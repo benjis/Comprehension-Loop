@@ -13,7 +13,10 @@ from cw_loop.checkpoint import (
     SliceStatus,
     acquire_run_lock,
     create_run_checkpoint,
+    is_run_currently_locked,
+    list_runs_readonly,
     load_run_checkpoint,
+    load_run_state_readonly,
     resolve_slice_log_path,
     save_run_status,
     save_slice_checkpoint,
@@ -245,3 +248,137 @@ def test_checkpoint_migrates_legacy_db_missing_build_attempts_column(tmp_path: P
     assert "build_attempts" in columns
     assert "log_path" in columns
     assert "conflict_merged" in columns
+
+
+def test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns(tmp_path: Path) -> None:
+    repo_root = tmp_path / "clean_repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+
+    common_dir = resolve_git_common_dir(repo_root)
+    cw_loop_dir = common_dir / "cw-loop"
+    assert not cw_loop_dir.exists()
+
+    assert list_runs_readonly(repo_root) == ()
+    assert load_run_state_readonly(repo_root, None) is None
+    with pytest.raises(CheckpointError) as missing_err:
+        load_run_state_readonly(repo_root, "missing-id")
+    assert missing_err.value.code == "RUN_NOT_FOUND"
+    assert not cw_loop_dir.exists()
+
+    # Legacy DB missing build_attempts, log_path, conflict_merged must remain unaltered on readonly load.
+    db_path = cw_loop_dir / "runs.sqlite3"
+    cw_loop_dir.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
+    with connection:
+        connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '1')")
+        connection.execute(
+            """
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                repo_root TEXT NOT NULL,
+                run_branch TEXT NOT NULL,
+                agent_cmd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE slice_states (
+                run_id TEXT NOT NULL,
+                slice_id TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                blocked_by_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                design_attempts INTEGER NOT NULL DEFAULT 0,
+                worktree_path TEXT,
+                slice_branch TEXT,
+                base_commit TEXT,
+                merged_commit TEXT,
+                design_snapshot TEXT,
+                last_feedback TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                PRIMARY KEY (run_id, slice_id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO runs (run_id, repo_root, run_branch, agent_cmd, status, created_at, updated_at)
+            VALUES ('legacy-ro', ?, 'cw-loop/run-legacy-ro', 'echo ok', 'paused',
+                    '2026-12-28T00:00:00+00:00', '2026-12-28T00:05:00+00:00')
+            """,
+            (str(repo_root.resolve()),),
+        )
+        connection.execute(
+            """
+            INSERT INTO slice_states (
+                run_id, slice_id, order_index, blocked_by_json, status, design_attempts
+            ) VALUES ('legacy-ro', 'slice-legacy', 0, '[]', 'awaiting_design_approval', 1)
+            """
+        )
+    connection.close()
+
+    loaded = load_run_state_readonly(repo_root, "legacy-ro")
+    assert loaded is not None
+    assert loaded.created_at == "2026-12-28T00:00:00+00:00"
+    assert loaded.updated_at == "2026-12-28T00:05:00+00:00"
+    assert loaded.slices[0].build_attempts == 0
+    assert loaded.slices[0].conflict_merged is False
+    assert loaded.slices[0].log_path == str(resolve_slice_log_path(repo_root, "legacy-ro", "slice-legacy"))
+
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        columns = [row[1] for row in verify_conn.execute("PRAGMA table_info(slice_states)").fetchall()]
+    finally:
+        verify_conn.close()
+    assert "conflict_merged" not in columns
+    assert "build_attempts" not in columns
+
+
+def test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback(tmp_path: Path) -> None:
+    import os
+
+    repo_root = tmp_path / "wal_repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+
+    queued = (PlannedSlice(slice_id="slice-a", blocked_by=(), classification=SliceClassification.PENDING),)
+    created = create_run_checkpoint(repo_root, "wal-run", "cw-loop/run-wal", "echo ok", queued)
+
+    with acquire_run_lock(repo_root, created.run_id):
+        assert is_run_currently_locked(repo_root, created.run_id) is True
+        snapshot = load_run_state_readonly(repo_root, created.run_id)
+        assert snapshot is not None
+        assert snapshot.run_id == "wal-run"
+        # Foreground writes succeed while readonly connection is queried.
+        save_run_status(repo_root, created.run_id, RunStatus.PAUSED)
+        snapshot2 = load_run_state_readonly(repo_root, created.run_id)
+        assert snapshot2 is not None
+        assert snapshot2.status == RunStatus.PAUSED
+
+    assert is_run_currently_locked(repo_root, created.run_id) is False
+    assert is_run_currently_locked(repo_root, "nonexistent-lock") is False
+
+    # Simulate unwritable directory with WAL database: fallback to immutable=1 still reads snapshot.
+    common_dir = resolve_git_common_dir(repo_root)
+    cw_loop_dir = common_dir / "cw-loop"
+    db_path = cw_loop_dir / "runs.sqlite3"
+    # Remove any existing shm/wal sidecars after clean close, then make directory read-only.
+    for sidecar_suffix in ("-shm", "-wal"):
+        sidecar = Path(f"{db_path}{sidecar_suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+    original_mode = cw_loop_dir.stat().st_mode
+    try:
+        os.chmod(cw_loop_dir, 0o555)
+        ro_runs = list_runs_readonly(repo_root)
+        assert len(ro_runs) == 1
+        assert ro_runs[0].run_id == "wal-run"
+    finally:
+        os.chmod(cw_loop_dir, original_mode)

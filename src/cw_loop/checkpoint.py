@@ -71,6 +71,8 @@ class RunState:
     agent_cmd: str
     status: RunStatus
     slices: tuple[SliceState, ...]
+    created_at: str = ""
+    updated_at: str = ""
 
 
 class CheckpointError(Exception):
@@ -193,6 +195,8 @@ def create_run_checkpoint(
         agent_cmd=agent_cmd,
         status=RunStatus.RUNNING,
         slices=tuple(initial_slice_states),
+        created_at=now_iso,
+        updated_at=now_iso,
     )
 
 
@@ -239,6 +243,95 @@ def load_run_checkpoint(repo_root: Path, run_id: str | None = None) -> RunState:
         raise CheckpointError("NO_RESUMABLE_RUN", "No paused or interrupted run found for this repository.")
     finally:
         connection.close()
+
+
+def load_run_state_readonly(repo_root: Path, run_id: str | None = None) -> RunState | None:
+    db_path = resolve_checkpoint_db_path(repo_root)
+    if not db_path.is_file():
+        if run_id is not None:
+            raise CheckpointError("RUN_NOT_FOUND", f"Run '{run_id}' was not found for this repository.")
+        return None
+
+    can_use_immutable = not has_any_active_run_lock(repo_root)
+    connection = open_readonly_checkpoint_connection(repo_root, can_use_immutable)
+    try:
+        if run_id is not None:
+            run_row = fetch_run_row_by_id(connection, run_id)
+            if run_row is None:
+                raise CheckpointError("RUN_NOT_FOUND", f"Run '{run_id}' was not found for this repository.")
+            slice_states = fetch_slice_states_readonly(connection, repo_root, run_id)
+            return build_run_state(run_row, slice_states)
+
+        run_row = fetch_latest_run_row(connection)
+        if run_row is None:
+            return None
+        latest_run_id = str(run_row["run_id"])
+        slice_states = fetch_slice_states_readonly(connection, repo_root, latest_run_id)
+        return build_run_state(run_row, slice_states)
+    finally:
+        connection.close()
+
+
+def list_runs_readonly(repo_root: Path) -> tuple[RunState, ...]:
+    db_path = resolve_checkpoint_db_path(repo_root)
+    if not db_path.is_file():
+        return ()
+
+    can_use_immutable = not has_any_active_run_lock(repo_root)
+    connection = open_readonly_checkpoint_connection(repo_root, can_use_immutable)
+    try:
+        run_rows = fetch_all_run_rows(connection)
+        states: list[RunState] = []
+        for run_row in run_rows:
+            run_id = str(run_row["run_id"])
+            slice_states = fetch_slice_states_readonly(connection, repo_root, run_id)
+            states.append(build_run_state(run_row, slice_states))
+        return tuple(states)
+    finally:
+        connection.close()
+
+
+def open_readonly_checkpoint_connection(
+    repo_root: Path,
+    allow_immutable_fallback: bool,
+) -> sqlite3.Connection:
+    db_path = resolve_checkpoint_db_path(repo_root)
+    readonly_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(readonly_uri, uri=True, timeout=SQLITE_CONNECT_TIMEOUT_SECONDS)
+        connection.row_factory = sqlite3.Row
+        connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
+        connection.execute("PRAGMA query_only=ON;")
+        # Trigger a lightweight read so WAL sidecar permission errors surface here instead of later.
+        connection.execute("SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchall()
+        return connection
+    except sqlite3.OperationalError as error:
+        if connection is not None:
+            connection.close()
+        if not allow_immutable_fallback:
+            raise CheckpointError(
+                "CHECKPOINT_READ_FAILED",
+                f"Failed to open checkpoint database read-only: {error}",
+            ) from error
+        immutable_uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        fallback_connection: sqlite3.Connection | None = None
+        try:
+            fallback_connection = sqlite3.connect(
+                immutable_uri,
+                uri=True,
+                timeout=SQLITE_CONNECT_TIMEOUT_SECONDS,
+            )
+            fallback_connection.row_factory = sqlite3.Row
+            fallback_connection.execute("PRAGMA query_only=ON;")
+            return fallback_connection
+        except sqlite3.Error as fallback_error:
+            if fallback_connection is not None:
+                fallback_connection.close()
+            raise CheckpointError(
+                "CHECKPOINT_READ_FAILED",
+                f"Failed to open checkpoint database read-only: {fallback_error}",
+            ) from fallback_error
 
 
 def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState) -> None:
@@ -420,12 +513,16 @@ def resolve_run_lock_path(repo_root: Path, run_id: str) -> Path:
 
 def is_run_currently_locked(repo_root: Path, run_id: str) -> bool:
     lock_file_path = resolve_run_lock_path(repo_root, run_id)
-    if not lock_file_path.exists():
+    if not lock_file_path.is_file():
         return False
-    lock_handle = lock_file_path.open("a+", encoding="utf-8")
+    try:
+        lock_handle = lock_file_path.open("rb")
+    except OSError:
+        return False
     try:
         try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # GOTCHA: Shared non-blocking flock probes an active LOCK_EX without opening the lock file for writing.
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -434,9 +531,47 @@ def is_run_currently_locked(repo_root: Path, run_id: str) -> bool:
         lock_handle.close()
 
 
+def has_any_active_run_lock(repo_root: Path) -> bool:
+    common_dir = resolve_git_common_dir(repo_root)
+    checkpoint_dir = common_dir / CHECKPOINT_DIR_NAME
+    if not checkpoint_dir.is_dir():
+        return False
+    try:
+        entries = list(checkpoint_dir.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.suffix == ".lock" and entry.is_file():
+            candidate_run_id = entry.stem
+            if is_run_currently_locked(repo_root, candidate_run_id):
+                return True
+    return False
+
+
 def fetch_run_row_by_id(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
     cursor = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,))
     return cursor.fetchone()
+
+
+def fetch_latest_run_row(connection: sqlite3.Connection) -> sqlite3.Row | None:
+    cursor = connection.execute(
+        """
+        SELECT * FROM runs
+        ORDER BY updated_at DESC, rowid DESC
+        LIMIT 1
+        """
+    )
+    return cursor.fetchone()
+
+
+def fetch_all_run_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    cursor = connection.execute(
+        """
+        SELECT * FROM runs
+        ORDER BY updated_at DESC, rowid DESC
+        """
+    )
+    return list(cursor.fetchall())
 
 
 def fetch_resumable_run_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -488,7 +623,74 @@ def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[Sli
     return tuple(states)
 
 
+def fetch_slice_states_readonly(
+    connection: sqlite3.Connection,
+    repo_root: Path,
+    run_id: str,
+) -> tuple[SliceState, ...]:
+    cursor = connection.execute(
+        """
+        SELECT * FROM slice_states
+        WHERE run_id = ?
+        ORDER BY order_index ASC
+        """,
+        (run_id,),
+    )
+    rows = cursor.fetchall()
+    states: list[SliceState] = []
+    for row in rows:
+        column_names = set(row.keys())
+        slice_id = str(row["slice_id"])
+        raw_blocked_by = json.loads(str(row["blocked_by_json"]))
+        blocked_by = tuple(str(item) for item in raw_blocked_by)
+
+        if "build_attempts" in column_names and row["build_attempts"] is not None:
+            build_attempts = int(row["build_attempts"])
+        else:
+            build_attempts = 0
+
+        if "conflict_merged" in column_names and row["conflict_merged"] is not None:
+            is_conflict_merged = int(row["conflict_merged"]) != 0
+        else:
+            is_conflict_merged = False
+
+        if "log_path" in column_names and row["log_path"] is not None and str(row["log_path"]).strip() != "":
+            log_path_text = str(row["log_path"])
+        else:
+            log_path_text = str(resolve_slice_log_path(repo_root, run_id, slice_id))
+
+        slice_state = SliceState(
+            slice_id=slice_id,
+            order_index=int(row["order_index"]),
+            blocked_by=blocked_by,
+            status=SliceStatus(str(row["status"])),
+            design_attempts=int(row["design_attempts"]),
+            build_attempts=build_attempts,
+            worktree_path=row["worktree_path"],
+            slice_branch=row["slice_branch"],
+            base_commit=row["base_commit"],
+            merged_commit=row["merged_commit"],
+            design_snapshot=row["design_snapshot"],
+            last_feedback=row["last_feedback"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            log_path=log_path_text,
+            conflict_merged=is_conflict_merged,
+        )
+        states.append(slice_state)
+    return tuple(states)
+
+
 def build_run_state(run_row: sqlite3.Row, slice_states: tuple[SliceState, ...]) -> RunState:
+    column_names = set(run_row.keys())
+    if "created_at" in column_names and run_row["created_at"] is not None:
+        created_at = str(run_row["created_at"])
+    else:
+        created_at = ""
+    if "updated_at" in column_names and run_row["updated_at"] is not None:
+        updated_at = str(run_row["updated_at"])
+    else:
+        updated_at = ""
     return RunState(
         run_id=str(run_row["run_id"]),
         repo_root=Path(str(run_row["repo_root"])),
@@ -496,6 +698,8 @@ def build_run_state(run_row: sqlite3.Row, slice_states: tuple[SliceState, ...]) 
         agent_cmd=str(run_row["agent_cmd"]),
         status=RunStatus(str(run_row["status"])),
         slices=slice_states,
+        created_at=created_at,
+        updated_at=updated_at,
     )
 
 

@@ -669,3 +669,287 @@ elif phase == "merge_conflict":
     finally:
         fail_conn.close()
     assert fail_flags == [0, 0]
+
+
+def test_cli_status_empty_repo_errors_and_conflict_flags(tmp_path: Path) -> None:
+    repo_root = tmp_path / "empty_repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    commit_all(repo_root)
+
+    status_empty = run_cli(["status", "--repo", str(repo_root)])
+    assert status_empty.returncode == 0
+    assert "No recorded runs found for this repository." in status_empty.stdout
+    assert_english_only(status_empty.stdout)
+    assert not (repo_root / ".git" / "cw-loop").exists()
+
+    all_empty = run_cli(["status", "--all", "--repo", str(repo_root)])
+    assert all_empty.returncode == 0
+    assert "No recorded runs found for this repository." in all_empty.stdout
+    assert not (repo_root / ".git" / "cw-loop").exists()
+
+    missing_id = run_cli(["status", "missing-run", "--repo", str(repo_root)])
+    assert missing_id.returncode == 1
+    assert "Error [RUN_NOT_FOUND]" in missing_id.stderr
+
+    conflict_flags = run_cli(["status", "--all", "some-run", "--repo", str(repo_root)])
+    assert conflict_flags.returncode == 2
+    assert "cannot be used together" in conflict_flags.stderr
+
+    not_git = tmp_path / "not_a_repo"
+    not_git.mkdir()
+    non_git_result = run_cli(["status", "--repo", str(not_git)])
+    assert non_git_result.returncode == 1
+    assert "Error [NOT_A_GIT_REPO]" in non_git_result.stderr
+
+
+def test_cli_status_concurrent_active_run_and_history_list(tmp_path: Path) -> None:
+    import time
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b", blocked_by="slice-a")
+    commit_all(repo_root)
+    agent_cmd = write_cli_stub_agent(tmp_path / "stub.py")
+
+    environment = os.environ.copy()
+    existing_pythonpath = environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pythonpath}" if existing_pythonpath != "" else str(SRC_DIR)
+
+    foreground = subprocess.Popen(
+        [sys.executable, "-m", "cw_loop.cli", "run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    )
+    try:
+        # Wait until foreground hits the Design Interrupt and writes awaiting_design_approval.
+        db_path = resolve_checkpoint_db_path(repo_root)
+        reached_interrupt = False
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if db_path.is_file():
+                try:
+                    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+                    row = conn.execute(
+                        "SELECT status FROM slice_states WHERE slice_id = 'slice-a'"
+                    ).fetchone()
+                    conn.close()
+                    if row is not None and row[0] == "awaiting_design_approval":
+                        reached_interrupt = True
+                        break
+                except sqlite3.Error:
+                    pass
+            time.sleep(0.05)
+        assert reached_interrupt is True
+
+        # Query status concurrently while foreground process holds the Run lock.
+        status_active = run_cli(["status", "--repo", str(repo_root)])
+        assert status_active.returncode == 0
+        assert_english_only(status_active.stdout)
+        assert "(active)" in status_active.stdout
+        assert "Resume:" not in status_active.stdout
+        assert "awaiting_design_approval" in status_active.stdout
+        assert "Pending Interrupts:" in status_active.stdout
+        assert "slice-a [design approval]" in status_active.stdout
+        assert ".log" in status_active.stdout
+
+        status_all = run_cli(["status", "--all", "--repo", str(repo_root)])
+        assert status_all.returncode == 0
+        assert_english_only(status_all.stdout)
+        assert "Recorded Runs" in status_all.stdout
+        assert "(active)" in status_all.stdout
+        assert "1 pending" in status_all.stdout
+
+        # Now approve both slices so foreground finishes cleanly.
+        assert foreground.stdin is not None
+        foreground.stdin.write("a\na\n")
+        foreground.stdin.flush()
+        stdout_text, stderr_text = foreground.communicate(timeout=30)
+    finally:
+        if foreground.poll() is None:
+            foreground.kill()
+            foreground.wait(timeout=5)
+
+    assert foreground.returncode == 0, stderr_text
+    assert "Run completed: 2/2 slice(s) merged into cw-loop/run-" in stdout_text
+    assert "=== Run Summary ===" in stdout_text
+    assert "No high-risk signals detected (no hotspots, auto conflict merges, or design drift)." in stdout_text
+
+
+def test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root)
+    main_head_before = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "main"],
+        text=True,
+    ).strip()
+
+    agent_script = tmp_path / "summary_agent.py"
+    agent_script.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+if phase == "design":
+    declared = "a.py" if slice_id == "slice-a" else "b.py"
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n\\n### Blast Radius\\n- `{{declared}}`\\n", encoding="utf-8")
+elif phase == "build":
+    if slice_id == "slice-a":
+        trace = {{
+            "schemaVersion": 1,
+            "slice": slice_id,
+            "nodes": [
+                {{"id": "R1", "type": "requirement", "kind": "business", "summary": "r1"}},
+                {{"id": "R2", "type": "requirement", "kind": "business", "summary": "r2"}},
+                {{"id": "D1", "type": "design", "kind": "rule", "origin": "design", "summary": "d1"}},
+                {{"id": "D2", "type": "design", "kind": "rule", "origin": "design", "summary": "d2"}},
+                {{"id": "C1", "type": "code", "kind": "symbol", "anchor": "src/app/core.py#dispatch"}},
+            ],
+            "edges": [
+                {{"from": "R1", "to": "D1", "relation": "realized_by"}},
+                {{"from": "R2", "to": "D1", "relation": "realized_by"}},
+                {{"from": "D1", "to": "C1", "relation": "implemented_by"}},
+                {{"from": "D2", "to": "C1", "relation": "implemented_by"}},
+            ],
+        }}
+        build_doc = "# Build A\\n\\n## Structural Delta\\n\\nNone\\n"
+    else:
+        trace = {{
+            "schemaVersion": 1,
+            "slice": slice_id,
+            "nodes": [
+                {{"id": "BD1", "type": "design", "kind": "rule", "origin": "build-delta", "summary": "runtime tweak"}},
+            ],
+            "edges": [],
+        }}
+        build_doc = "# Build B\\n\\n## Structural Delta\\n\\n| Loc | Delta |\\n| --- | --- |\\n| `shared.py` | merged |\\n"
+    (slice_dir / "build-design.md").write_text(build_doc, encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps(trace), encoding="utf-8")
+    val = "1" if slice_id == "slice-a" else "2"
+    (worktree / "shared.py").write_text(f"VALUE = {{val}}\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{
+        "status": "completed",
+        "build": {{"test_commands": ["{sys.executable} -c \\"import sys; sys.exit(0)\\""]}},
+    }}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+elif phase == "merge_conflict":
+    (worktree / "shared.py").write_text("VALUE = 3\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", f"{sys.executable} {agent_script}"],
+        stdin_text="a\na\n",
+    )
+    assert result.returncode == 0
+    assert_english_only(result.stdout)
+    assert "=== Run Summary ===" in result.stdout
+    assert "slice-a" in result.stdout
+    assert "slice-b" in result.stdout
+    assert "hotspot" in result.stdout
+    assert "conflict-merged" in result.stdout
+    assert "design-drift" in result.stdout
+    assert (
+        "slice-b [conflict-merged, design-drift]" in result.stdout
+        or "slice-a [hotspot, conflict-merged]" in result.stdout
+    )
+    assert "src/app/core.py#dispatch (2 designs / 2 reqs)" in result.stdout
+    assert "BD1" in result.stdout
+    assert "/cw-walkthrough --slice slice-b" in result.stdout
+    assert "/cw-walkthrough --slice slice-a" in result.stdout
+    assert "main branch untouched; not auto-merged" in result.stdout
+
+    # Confirm main branch was untouched.
+    main_head_after = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "main"],
+        text=True,
+    ).strip()
+    assert main_head_after == main_head_before
+
+    # Replay summary via cw-loop status <run_id>.
+    conn = sqlite3.connect(str(resolve_checkpoint_db_path(repo_root)))
+    run_id = conn.execute("SELECT run_id FROM runs").fetchone()[0]
+    conn.close()
+    replay = run_cli(["status", run_id, "--repo", str(repo_root)])
+    assert replay.returncode == 0
+    assert_english_only(replay.stdout)
+    assert "=== Run Summary ===" in replay.stdout
+    assert "conflict-merged" in replay.stdout
+    assert "design-drift" in replay.stdout
+    assert "hotspot" in replay.stdout
+    assert "Pending Interrupts:" not in replay.stdout
+
+    # Aborted run with partially merged slice also prints Run Summary and exits 2 with 0 pending interrupts.
+    abort_repo = tmp_path / "abort_partial_repo"
+    abort_repo.mkdir()
+    init_git_repo(abort_repo)
+    write_slice(abort_repo, "slice-a")
+    write_slice(abort_repo, "slice-b", blocked_by="slice-a")
+    commit_all(abort_repo)
+
+    abort_agent = tmp_path / "abort_partial_agent.py"
+    abort_agent.write_text(
+        """
+import json, os
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+if phase == "design":
+    (slice_dir / "design.md").write_text(f"# Design {slice_id}\\n", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text("## Structural Delta\\n\\n- extra helper\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({"schemaVersion": 1, "slice": slice_id, "nodes": [], "edges": []}), encoding="utf-8")
+    (worktree / f"{slice_id}.txt").write_text("ok\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"schema_version": 1, "slices": {}}
+    state.setdefault("slices", {})[slice_id] = {"status": "completed"}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    aborted = run_cli(
+        ["run", "--repo", str(abort_repo), "--yes", "--agent-cmd", f"{sys.executable} {abort_agent}"],
+        stdin_text="a\nx\n",
+    )
+    assert aborted.returncode == 2
+    assert "Run aborted on cw-loop/run-" in aborted.stdout
+    assert "=== Run Summary ===" in aborted.stdout
+    assert "design-drift" in aborted.stdout
+    assert_english_only(aborted.stdout)
+
+    abort_conn = sqlite3.connect(str(resolve_checkpoint_db_path(abort_repo)))
+    abort_run_id = abort_conn.execute("SELECT run_id FROM runs").fetchone()[0]
+    abort_conn.close()
+    abort_all = run_cli(["status", "--all", "--repo", str(abort_repo)])
+    assert abort_all.returncode == 0
+    assert "0 pending" in abort_all.stdout
+    abort_status = run_cli(["status", abort_run_id, "--repo", str(abort_repo)])
+    assert abort_status.returncode == 0
+    assert "Pending Interrupts:" not in abort_status.stdout
+    assert "=== Run Summary ===" in abort_status.stdout

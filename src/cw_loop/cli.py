@@ -6,7 +6,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cw_loop.agent import AgentContractError, resolve_agent_command
-from cw_loop.checkpoint import CheckpointError, RunStatus
+from cw_loop.checkpoint import (
+    CheckpointError,
+    RunStatus,
+    is_run_currently_locked,
+    list_runs_readonly,
+)
 from cw_loop.git_ops import GitOperationError
 from cw_loop.runner import (
     BuildDecision,
@@ -25,6 +30,13 @@ from cw_loop.scope import (
     SliceClassification,
     apply_user_skips,
     build_run_scope,
+    resolve_git_repository_root,
+)
+from cw_loop.summary import (
+    format_run_list,
+    format_run_status,
+    format_run_summary,
+    inspect_run_status,
 )
 
 EXIT_OK = 0
@@ -59,6 +71,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_path=repo_path,
             run_id=parsed_args.run_id,
             cli_agent_cmd=parsed_args.agent_cmd,
+        )
+
+    if parsed_args.command == "status":
+        return execute_status_command(
+            repo_path=repo_path,
+            run_id=parsed_args.run_id,
+            show_all=parsed_args.all,
         )
 
     try:
@@ -131,6 +150,43 @@ def execute_resume_command(
     return render_run_outcome(result, repo_path)
 
 
+def execute_status_command(
+    repo_path: Path,
+    run_id: str | None,
+    show_all: bool,
+) -> int:
+    if show_all and run_id is not None:
+        print("Error: --all and run_id cannot be used together.", file=sys.stderr)
+        return EXIT_CANCELLED
+
+    try:
+        repo_root = resolve_git_repository_root(repo_path)
+        all_runs = list_runs_readonly(repo_root)
+        if show_all:
+            if len(all_runs) == 0:
+                print("No recorded runs found for this repository.")
+                return EXIT_OK
+            active_run_ids = frozenset(
+                run_state.run_id
+                for run_state in all_runs
+                if is_run_currently_locked(repo_root, run_state.run_id)
+            )
+            print(format_run_list(all_runs, repo_root, active_run_ids))
+            return EXIT_OK
+
+        snapshot = inspect_run_status(repo_root, run_id)
+    except (ScopeValidationError, CheckpointError) as error:
+        print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if snapshot is None:
+        print("No recorded runs found for this repository.")
+        return EXIT_OK
+
+    print(format_run_status(snapshot, repo_path, len(all_runs)))
+    return EXIT_OK
+
+
 def render_run_outcome(result: RunResult, repo_path: Path) -> int:
     merged_count = len(result.completed_slices)
     total_slices = result.total_slices
@@ -157,18 +213,39 @@ def render_run_outcome(result: RunResult, repo_path: Path) -> int:
         )
         return EXIT_OK
 
+    summary_text = build_terminal_summary_text(repo_path, result.run_id)
+
     if result.status == RunStatus.ABORTED:
-        print(
+        headline = (
             f"Run aborted on {result.run_branch} "
             f"({merged_count}/{total_slices} slice(s) merged; temporary worktree cleaned up)."
         )
+        if summary_text != "":
+            print(f"{headline}\n\n{summary_text}")
+        else:
+            print(headline)
         return EXIT_CANCELLED
 
-    print(
+    headline = (
         f"Run completed: {merged_count}/{total_slices} slice(s) merged into "
         f"{result.run_branch} (main branch untouched)."
     )
+    if summary_text != "":
+        print(f"{headline}\n\n{summary_text}")
+    else:
+        print(headline)
     return EXIT_OK
+
+
+def build_terminal_summary_text(repo_path: Path, run_id: str) -> str:
+    try:
+        repo_root = resolve_git_repository_root(repo_path)
+        snapshot = inspect_run_status(repo_root, run_id)
+    except (ScopeValidationError, CheckpointError):
+        return ""
+    if snapshot is None or snapshot.summary_report is None:
+        return ""
+    return format_run_summary(snapshot.summary_report)
 
 
 def prompt_build_decision(context: BuildInterruptContext) -> BuildDecision:
@@ -343,6 +420,27 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COMMAND",
         help="Override headless Coding Agent command template for this resume session.",
+    )
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Read-only status view for active, paused, or historical Runs and Run Summary.",
+    )
+    status_parser.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Optional Run ID to inspect (defaults to the most recently updated Run).",
+    )
+    status_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the target Git repository root (default: .).",
+    )
+    status_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="List all recorded Runs for this repository (cannot be combined with run_id).",
     )
     return parser
 
