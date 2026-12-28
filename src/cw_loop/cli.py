@@ -5,6 +5,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from cw_loop.agent import AgentContractError, resolve_agent_command
+from cw_loop.git_ops import GitOperationError
+from cw_loop.runner import run_serial_loop
 from cw_loop.scope import (
     RunScope,
     ScopeValidationError,
@@ -55,11 +58,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No queued slices remain.")
         return EXIT_OK
 
+    try:
+        agent_cmd = resolve_agent_command(parsed_args.agent_cmd)
+    except AgentContractError as error:
+        print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
+        return EXIT_ERROR
+
     if parsed_args.yes:
         print(f"Scope confirmed: {len(queued_ids)} slice(s) queued for execution.")
+        confirmed_scope: RunScope | None = scope
+    else:
+        confirmed_scope = run_interactive_confirmation(scope)
+        if confirmed_scope is None:
+            return EXIT_CANCELLED
+
+    confirmed_queued_ids = confirmed_scope.queued_ids()
+    if len(confirmed_queued_ids) == 0:
         return EXIT_OK
 
-    return run_interactive_confirmation(scope)
+    try:
+        result = run_serial_loop(confirmed_scope, agent_cmd, on_event=print)
+    except GitOperationError as error:
+        print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
+        return EXIT_ERROR
+
+    total_queued = len(confirmed_queued_ids)
+    merged_count = len(result.completed_slices)
+    if result.error_code is not None:
+        print(f"Error [{result.error_code}]: {result.error_message}", file=sys.stderr)
+        print(
+            f"Run aborted on {result.run_branch} "
+            f"({merged_count}/{total_queued} slice(s) merged; temporary worktree cleaned up)."
+        )
+        return EXIT_ERROR
+
+    print(
+        f"Run completed: {merged_count}/{total_queued} slice(s) merged into "
+        f"{result.run_branch} (main branch untouched)."
+    )
+    return EXIT_OK
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -107,6 +144,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--yes",
         action="store_true",
         help="Skip interactive prompt and confirm the current queued scope.",
+    )
+    run_parser.add_argument(
+        "--agent-cmd",
+        default=None,
+        metavar="COMMAND",
+        help="Headless Coding Agent command template (falls back to CW_LOOP_AGENT_CMD).",
     )
     return parser
 
@@ -168,13 +211,13 @@ def format_scope_preview(scope: RunScope) -> str:
     return "\n".join(lines)
 
 
-def run_interactive_confirmation(initial_scope: RunScope) -> int:
+def run_interactive_confirmation(initial_scope: RunScope) -> RunScope | None:
     current_scope = initial_scope
     while True:
         queued_count = len(current_scope.queued_ids())
         if queued_count == 0:
             print("No queued slices remain.")
-            return EXIT_OK
+            return current_scope
 
         prompt = (
             f"Proceed with the {queued_count} queued slice(s)? "
@@ -184,18 +227,18 @@ def run_interactive_confirmation(initial_scope: RunScope) -> int:
             raw_answer = input(prompt)
         except EOFError:
             print("Aborted: no confirmation received.")
-            return EXIT_CANCELLED
+            return None
 
         answer = raw_answer.strip()
         lowered = answer.lower()
 
         if lowered == "y" or lowered == "yes":
             print(f"Scope confirmed: {queued_count} slice(s) queued for execution.")
-            return EXIT_OK
+            return current_scope
 
         if lowered == "n" or lowered == "no" or lowered == "q" or lowered == "quit":
             print("Cancelled by user.")
-            return EXIT_CANCELLED
+            return None
 
         skip_target = parse_skip_command(answer)
         if skip_target is not None:
