@@ -60,6 +60,7 @@ class SliceState:
     error_code: str | None
     error_message: str | None
     log_path: str | None = None
+    conflict_merged: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,8 +139,9 @@ def create_run_checkpoint(
                     INSERT INTO slice_states (
                         run_id, slice_id, order_index, blocked_by_json, status,
                         design_attempts, build_attempts, worktree_path, slice_branch, base_commit,
-                        merged_commit, design_snapshot, last_feedback, error_code, error_message, log_path
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        merged_commit, design_snapshot, last_feedback, error_code, error_message,
+                        log_path, conflict_merged
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -158,6 +160,7 @@ def create_run_checkpoint(
                         None,
                         None,
                         log_path_text,
+                        0,
                     ),
                 )
                 initial_slice_states.append(
@@ -177,6 +180,7 @@ def create_run_checkpoint(
                         error_code=None,
                         error_message=None,
                         log_path=log_path_text,
+                        conflict_merged=False,
                     )
                 )
     finally:
@@ -238,6 +242,10 @@ def load_run_checkpoint(repo_root: Path, run_id: str | None = None) -> RunState:
 
 
 def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState) -> None:
+    if slice_state.conflict_merged:
+        conflict_merged_flag = 1
+    else:
+        conflict_merged_flag = 0
     now_iso = current_utc_timestamp()
     connection = open_checkpoint_connection(repo_root)
     try:
@@ -256,7 +264,8 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                     last_feedback = ?,
                     error_code = ?,
                     error_message = ?,
-                    log_path = ?
+                    log_path = ?,
+                    conflict_merged = ?
                 WHERE run_id = ? AND slice_id = ?
                 """,
                 (
@@ -272,6 +281,7 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                     slice_state.error_code,
                     slice_state.error_message,
                     slice_state.log_path,
+                    conflict_merged_flag,
                     run_id,
                     slice_state.slice_id,
                 ),
@@ -366,6 +376,7 @@ def initialize_checkpoint_schema(connection: sqlite3.Connection) -> None:
                 error_code TEXT,
                 error_message TEXT,
                 log_path TEXT,
+                conflict_merged INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (run_id, slice_id)
             )
             """
@@ -385,6 +396,10 @@ def ensure_slice_states_columns(connection: sqlite3.Connection) -> None:
     if "log_path" not in existing_columns:
         connection.execute(
             "ALTER TABLE slice_states ADD COLUMN log_path TEXT"
+        )
+    if "conflict_merged" not in existing_columns:
+        connection.execute(
+            "ALTER TABLE slice_states ADD COLUMN conflict_merged INTEGER NOT NULL DEFAULT 0"
         )
 
 
@@ -450,6 +465,7 @@ def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[Sli
     for row in rows:
         raw_blocked_by = json.loads(str(row["blocked_by_json"]))
         blocked_by = tuple(str(item) for item in raw_blocked_by)
+        is_conflict_merged = int(row["conflict_merged"]) != 0
         slice_state = SliceState(
             slice_id=str(row["slice_id"]),
             order_index=int(row["order_index"]),
@@ -466,6 +482,7 @@ def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[Sli
             error_code=row["error_code"],
             error_message=row["error_message"],
             log_path=row["log_path"],
+            conflict_merged=is_conflict_merged,
         )
         states.append(slice_state)
     return tuple(states)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,10 +14,12 @@ from cw_loop.agent import (
     AgentContractError,
     AgentInvocation,
     AgentPhase,
+    collect_reverification_test_commands,
     extract_design_summary,
     format_agent_failure_detail,
     resolve_agent_command,
     run_headless_agent,
+    run_slice_verification_tests,
     verify_build_artifacts,
     verify_design_artifacts,
 )
@@ -31,11 +34,14 @@ from cw_loop.checkpoint import (
 )
 from cw_loop.git_ops import (
     GitOperationError,
+    MergeConflictContext,
+    MergeOutcome,
     cleanup_slice_worktree,
     commit_and_merge_slice,
     create_run_branch,
     create_slice_worktree,
     resolve_branch_commit,
+    verify_no_conflict_markers,
 )
 from cw_loop.runner import (
     BuildDecision,
@@ -323,7 +329,10 @@ def test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw(tmp_path: 
             ".cw/slices/slice-a/trace.json",
             ".cw/state.json",
         )
-        merged_sha = commit_and_merge_slice(repo_root, run_branch, worktree, required_paths)
+        merge_outcome = commit_and_merge_slice(repo_root, run_branch, worktree, required_paths)
+        assert isinstance(merge_outcome, MergeOutcome)
+        assert merge_outcome.conflict_merged is False
+        merged_sha = merge_outcome.merged_commit
         tree_paths = list_tree_paths(repo_root, merged_sha)
         for rel_path in required_paths:
             assert rel_path in tree_paths
@@ -386,7 +395,9 @@ def test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch
         write_valid_cw_artifacts(worktree.worktree_path, "slice-a")
         (worktree.worktree_path / "agent_commit.py").write_text("OK = True\n", encoding="utf-8")
         commit_all(worktree.worktree_path, "agent committed itself")
-        merged_sha = commit_and_merge_slice(repo_root, run_branch, worktree, required_paths)
+        merge_outcome = commit_and_merge_slice(repo_root, run_branch, worktree, required_paths)
+        assert merge_outcome.conflict_merged is False
+        merged_sha = merge_outcome.merged_commit
         assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_sha
     finally:
         cleanup_slice_worktree(repo_root, worktree)
@@ -1405,11 +1416,11 @@ def test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict(t
                 ".cw/slices/slice-a/trace.json",
                 ".cw/state.json",
             ),
-        )
+        ).merged_commit
 
         write_valid_cw_artifacts(wt_b.worktree_path, "slice-b")
         (wt_b.worktree_path / "b.py").write_text("B = 2\n", encoding="utf-8")
-        merged_b = commit_and_merge_slice(
+        merged_b_outcome = commit_and_merge_slice(
             repo_root,
             run_branch,
             wt_b,
@@ -1420,6 +1431,8 @@ def test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict(t
                 ".cw/state.json",
             ),
         )
+        assert merged_b_outcome.conflict_merged is False
+        merged_b = merged_b_outcome.merged_commit
         assert merged_b != merged_a
         merged_state_text = read_git_file(repo_root, merged_b, ".cw/state.json")
         merged_state = json.loads(merged_state_text)
@@ -1911,3 +1924,500 @@ if phase == "build":
     assert not any(c["phase"] == "design" for c in calls)
     b_call = [c for c in calls if c["slice_id"] == "slice-b"][0]
     assert b_call["failure_summary"] is not None and "prior crash" in b_call["failure_summary"]
+
+
+def test_verify_no_conflict_markers_checks_text_files_and_skips_deleted_or_binary(tmp_path: Path) -> None:
+    clean_file = tmp_path / "clean.py"
+    clean_file.write_text("VALUE = 1\n", encoding="utf-8")
+    binary_file = tmp_path / "blob.bin"
+    binary_file.write_bytes(b"\xff\xfe\x00<<<<<<<")
+    verify_no_conflict_markers(tmp_path, ("clean.py", "deleted.py", "blob.bin"))
+
+    for marker_line in ("<<<<<<< HEAD", "=======", ">>>>>>> other"):
+        marked_file = tmp_path / "marked.py"
+        marked_file.write_text(f"a = 1\n{marker_line}\nb = 2\n", encoding="utf-8")
+        with pytest.raises(GitOperationError) as marker_err:
+            verify_no_conflict_markers(tmp_path, ("marked.py",))
+        assert marker_err.value.code == "MERGE_CONFLICT_UNRESOLVED"
+
+
+def test_collect_reverification_test_commands_dedups_and_fails_closed(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "slices": {
+                    "slice-a": {"status": "completed", "build": {"test_commands": ["pytest -q a", "pytest -q shared"]}},
+                    "slice-c": {"status": "completed"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    upstream_sha = commit_all(repo_root, "upstream")
+
+    (repo_root / ".cw" / "state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "slices": {
+                    "slice-b": {"status": "completed", "build": {"test_commands": ["pytest -q b", "pytest -q shared"]}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    slice_sha = commit_all(repo_root, "slice-b")
+
+    commands = collect_reverification_test_commands(
+        repo_root=repo_root,
+        slice_head_sha=slice_sha,
+        slice_id="slice-b",
+        current_run_head=upstream_sha,
+        incoming_slice_ids=("slice-a", "slice-c"),
+    )
+    assert commands == ("pytest -q b", "pytest -q shared", "pytest -q a")
+
+    (repo_root / ".cw" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "slices": {"slice-missing": {"status": "completed"}}}),
+        encoding="utf-8",
+    )
+    missing_sha = commit_all(repo_root, "missing")
+    with pytest.raises(AgentContractError) as missing_err:
+        collect_reverification_test_commands(
+            repo_root=repo_root,
+            slice_head_sha=missing_sha,
+            slice_id="slice-missing",
+            current_run_head=upstream_sha,
+            incoming_slice_ids=(),
+        )
+    assert missing_err.value.code == "MERGE_REVERIFY_FAILED"
+
+    (repo_root / ".cw" / "state.json").write_text(
+        json.dumps({"schema_version": 1, "slices": {"slice-empty": {"status": "completed", "build": {"test_commands": []}}}}),
+        encoding="utf-8",
+    )
+    empty_sha = commit_all(repo_root, "empty")
+    with pytest.raises(AgentContractError) as empty_err:
+        collect_reverification_test_commands(
+            repo_root=repo_root,
+            slice_head_sha=empty_sha,
+            slice_id="slice-empty",
+            current_run_head=upstream_sha,
+            incoming_slice_ids=(),
+        )
+    assert empty_err.value.code == "MERGE_REVERIFY_FAILED"
+
+
+def test_run_slice_verification_tests_logs_output_and_raises_on_failure(tmp_path: Path) -> None:
+    log_path = tmp_path / "logs" / "slice-b.log"
+    run_slice_verification_tests(
+        worktree_path=tmp_path,
+        slice_id="slice-b",
+        test_commands=(f'{sys.executable} -c "print(\'REVERIFY_OK\')"',),
+        log_path=log_path,
+    )
+    assert "REVERIFY_OK" in log_path.read_text(encoding="utf-8")
+
+    with pytest.raises(AgentContractError) as fail_err:
+        run_slice_verification_tests(
+            worktree_path=tmp_path,
+            slice_id="slice-b",
+            test_commands=(f'{sys.executable} -c "import sys; sys.stderr.write(\'BOOM\\n\'); sys.exit(3)"',),
+            log_path=log_path,
+        )
+    assert fail_err.value.code == "MERGE_REVERIFY_FAILED"
+    assert "BOOM" in fail_err.value.message
+    assert "exit_code=3" in log_path.read_text(encoding="utf-8")
+
+
+def test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    run_id = "20261229-110000-auto01"
+    run_branch = create_run_branch(repo_root, run_id)
+    wt_a = create_slice_worktree(repo_root, run_id, run_branch, "slice-a")
+    wt_b = create_slice_worktree(repo_root, run_id, run_branch, "slice-b")
+    required_a = (
+        ".cw/slices/slice-a/design.md",
+        ".cw/slices/slice-a/build-design.md",
+        ".cw/slices/slice-a/trace.json",
+        ".cw/state.json",
+    )
+    required_b = (
+        ".cw/slices/slice-b/design.md",
+        ".cw/slices/slice-b/build-design.md",
+        ".cw/slices/slice-b/trace.json",
+        ".cw/state.json",
+    )
+    try:
+        write_valid_cw_artifacts(wt_a.worktree_path, "slice-a")
+        (wt_a.worktree_path / ".cw" / "slices" / "slice-a" / "design.md").write_text("# Design A\n\nAdds 10.\n", encoding="utf-8")
+        (wt_a.worktree_path / ".cw" / "slices" / "slice-a" / "build-design.md").write_text("# Build A\n\nImplemented +10.\n", encoding="utf-8")
+        (wt_a.worktree_path / "shared.py").write_text("VALUE = 10\n", encoding="utf-8")
+        merged_a = commit_and_merge_slice(repo_root, run_branch, wt_a, required_a).merged_commit
+
+        write_valid_cw_artifacts(wt_b.worktree_path, "slice-b")
+        (wt_b.worktree_path / "shared.py").write_text("VALUE = 20\n", encoding="utf-8")
+
+        captured_contexts: list[MergeConflictContext] = []
+        observed_commit_order: list[str] = []
+
+        def resolve_ok(ctx: MergeConflictContext) -> None:
+            captured_contexts.append(ctx)
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 30\n", encoding="utf-8")
+
+        def reverify_and_drop_temp(ctx: MergeConflictContext, final_head_sha: str) -> None:
+            status_out = subprocess.check_output(
+                ["git", "-C", str(ctx.worktree_path), "status", "--porcelain"],
+                text=True,
+            ).strip()
+            assert status_out == ""
+            assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+            assert read_git_file(repo_root, final_head_sha, "shared.py") == "VALUE = 30\n"
+            # Simulate a test run leaving an untracked temp file; it must NOT be committed.
+            (ctx.worktree_path / "pytest-temp-artifact.tmp").write_text("cache", encoding="utf-8")
+            observed_commit_order.append(final_head_sha)
+
+        outcome = commit_and_merge_slice(
+            repo_root,
+            run_branch,
+            wt_b,
+            required_b,
+            on_conflict_resolve=resolve_ok,
+            on_conflict_reverify=reverify_and_drop_temp,
+        )
+        assert outcome.conflict_merged is True
+        assert outcome.conflicted_files == ("shared.py",)
+        assert outcome.merged_commit == observed_commit_order[0]
+        assert len(captured_contexts) == 1
+        assert captured_contexts[0].conflicted_files == ("shared.py",)
+        assert [inc.slice_id for inc in captured_contexts[0].incoming_slices] == ["slice-a"]
+        assert "Adds 10." in captured_contexts[0].incoming_slices[0].design_markdown
+        assert "Implemented +10." in captured_contexts[0].incoming_slices[0].build_design_markdown
+        tree_paths = list_tree_paths(repo_root, outcome.merged_commit)
+        assert "pytest-temp-artifact.tmp" not in tree_paths
+        merged_state = json.loads(read_git_file(repo_root, outcome.merged_commit, ".cw/state.json"))
+        assert merged_state["slices"]["slice-a"]["status"] == "completed"
+        assert merged_state["slices"]["slice-b"]["status"] == "completed"
+    finally:
+        cleanup_slice_worktree(repo_root, wt_a)
+        cleanup_slice_worktree(repo_root, wt_b)
+
+
+def test_git_ops_code_conflict_edge_cases_and_clean_rollback(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    run_id = "20261229-110500-rb01"
+    run_branch = create_run_branch(repo_root, run_id)
+    wt_a = create_slice_worktree(repo_root, run_id, run_branch, "slice-a")
+    wt_b = create_slice_worktree(repo_root, run_id, run_branch, "slice-b")
+    required_a = (
+        ".cw/slices/slice-a/design.md",
+        ".cw/slices/slice-a/build-design.md",
+        ".cw/slices/slice-a/trace.json",
+        ".cw/state.json",
+    )
+    required_b = (
+        ".cw/slices/slice-b/design.md",
+        ".cw/slices/slice-b/build-design.md",
+        ".cw/slices/slice-b/trace.json",
+        ".cw/state.json",
+    )
+    try:
+        write_valid_cw_artifacts(wt_a.worktree_path, "slice-a")
+        (wt_a.worktree_path / "shared.py").write_text("VALUE = 1\n", encoding="utf-8")
+        merged_a = commit_and_merge_slice(repo_root, run_branch, wt_a, required_a).merged_commit
+
+        write_valid_cw_artifacts(wt_b.worktree_path, "slice-b")
+        (wt_b.worktree_path / "shared.py").write_text("VALUE = 2\n", encoding="utf-8")
+        slice_b_sha = commit_all(wt_b.worktree_path, "slice-b initial")
+
+        # 1. Leftover conflict marker -> rollback
+        def leave_marker(ctx: MergeConflictContext) -> None:
+            (ctx.worktree_path / "shared.py").write_text("<<<<<<< HEAD\nVALUE = 2\n=======\nVALUE = 1\n>>>>>>> other\n", encoding="utf-8")
+
+        with pytest.raises(GitOperationError) as marker_err:
+            commit_and_merge_slice(repo_root, run_branch, wt_b, required_b, on_conflict_resolve=leave_marker)
+        assert marker_err.value.code == "MERGE_CONFLICT_UNRESOLVED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+        assert read_git_ref(wt_b.worktree_path, "HEAD") == slice_b_sha
+
+        # 2. Agent runs git merge --abort and returns 0 -> rollback
+        def abort_merge(ctx: MergeConflictContext) -> None:
+            subprocess.run(["git", "-C", str(ctx.worktree_path), "merge", "--abort"], check=True)
+
+        with pytest.raises(GitOperationError) as abort_err:
+            commit_and_merge_slice(repo_root, run_branch, wt_b, required_b, on_conflict_resolve=abort_merge)
+        assert abort_err.value.code == "MERGE_CONFLICT_FAILED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+        assert read_git_ref(wt_b.worktree_path, "HEAD") == slice_b_sha
+
+        # 3. Agent self-commits then leaves dirty working tree change -> rollback
+        def self_commit_dirty(ctx: MergeConflictContext) -> None:
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 3\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(ctx.worktree_path), "add", "shared.py"], check=True)
+            subprocess.run(["git", "-C", str(ctx.worktree_path), "commit", "--no-edit"], check=True, capture_output=True)
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 4\n", encoding="utf-8")
+
+        with pytest.raises(GitOperationError) as dirty_err:
+            commit_and_merge_slice(repo_root, run_branch, wt_b, required_b, on_conflict_resolve=self_commit_dirty)
+        assert dirty_err.value.code == "MERGE_CONFLICT_UNRESOLVED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+        assert read_git_ref(wt_b.worktree_path, "HEAD") == slice_b_sha
+
+        # 4. Agent drops upstream slice entry from .cw/state.json -> rollback
+        def drop_upstream_state(ctx: MergeConflictContext) -> None:
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 3\n", encoding="utf-8")
+            state_path = ctx.worktree_path / ".cw" / "state.json"
+            state_path.write_text(json.dumps({"schema_version": 1, "slices": {"slice-b": {"status": "completed"}}}), encoding="utf-8")
+
+        with pytest.raises(GitOperationError) as state_err:
+            commit_and_merge_slice(repo_root, run_branch, wt_b, required_b, on_conflict_resolve=drop_upstream_state)
+        assert state_err.value.code == "MERGE_CONFLICT_FAILED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+        assert read_git_ref(wt_b.worktree_path, "HEAD") == slice_b_sha
+
+        # 5. Re-verification fails after local merge commit -> hard reset back to slice_b_sha
+        def resolve_clean(ctx: MergeConflictContext) -> None:
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 3\n", encoding="utf-8")
+
+        def fail_reverify(_ctx: MergeConflictContext, _final_sha: str) -> None:
+            raise AgentContractError("MERGE_REVERIFY_FAILED", "tests failed")
+
+        with pytest.raises(AgentContractError) as rev_err:
+            commit_and_merge_slice(
+                repo_root,
+                run_branch,
+                wt_b,
+                required_b,
+                on_conflict_resolve=resolve_clean,
+                on_conflict_reverify=fail_reverify,
+            )
+        assert rev_err.value.code == "MERGE_REVERIFY_FAILED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_a
+        assert read_git_ref(wt_b.worktree_path, "HEAD") == slice_b_sha
+
+        # 6. Agent self-commits cleanly -> accepted and marked conflict_merged=True
+        def self_commit_clean(ctx: MergeConflictContext) -> None:
+            (ctx.worktree_path / "shared.py").write_text("VALUE = 5\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(ctx.worktree_path), "add", "shared.py"], check=True)
+            subprocess.run(["git", "-C", str(ctx.worktree_path), "commit", "--no-edit"], check=True, capture_output=True)
+
+        accepted = commit_and_merge_slice(repo_root, run_branch, wt_b, required_b, on_conflict_resolve=self_commit_clean)
+        assert accepted.conflict_merged is True
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == accepted.merged_commit
+    finally:
+        cleanup_slice_worktree(repo_root, wt_a)
+        cleanup_slice_worktree(repo_root, wt_b)
+
+
+def test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    prompt_log = tmp_path / "conflict_prompts.jsonl"
+    test_log = tmp_path / "reverify_tests.log"
+    agent_cmd = write_stub_agent(
+        tmp_path / "conflict_agent.py",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+stdin_text = sys.stdin.read()
+
+if phase == "design":
+    declared_file = "declared_a.py" if slice_id == "slice-a" else "declared_b.py"
+    (slice_dir / "design.md").write_text(
+        f"# Design {{slice_id}}\\n\\nChanges behavior for {{slice_id}}.\\n\\n### Blast Radius\\n- `{{declared_file}}`\\n",
+        encoding="utf-8",
+    )
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(
+        f"# Build {{slice_id}}\\n\\nDelivered implementation for {{slice_id}}.\\n",
+        encoding="utf-8",
+    )
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    value = "1" if slice_id == "slice-a" else "2"
+    (worktree / "shared.py").write_text(f"VALUE = {{value}}\\n", encoding="utf-8")
+    test_script = f"import pathlib; pathlib.Path({str(test_log)!r}).open('a').write('{{slice_id}}' + chr(10))"
+    test_cmd = f"{{sys.executable}} -c \\"{{test_script}}\\""
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{
+        "status": "completed",
+        "build": {{"test_commands": [test_cmd]}},
+    }}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+elif phase == "merge_conflict":
+    with open({str(prompt_log)!r}, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{
+            "slice_id": slice_id,
+            "conflict_files": os.environ.get("CW_LOOP_CONFLICT_FILES"),
+            "incoming_slices": os.environ.get("CW_LOOP_INCOMING_SLICES"),
+            "stdin": stdin_text,
+        }}) + "\\n")
+    (worktree / "shared.py").write_text("VALUE = 12\\n", encoding="utf-8")
+""",
+    )
+
+    events: list[str] = []
+    scope = build_run_scope(repo_root)
+    result = run_loop(scope, agent_cmd, approve_all, fail_on_build_interrupt, on_event=events.append)
+    assert result.status == RunStatus.COMPLETED
+    assert len(result.completed_slices) == 2
+
+    prompt_records = [json.loads(line) for line in prompt_log.read_text(encoding="utf-8").splitlines()]
+    assert len(prompt_records) == 1
+    rec = prompt_records[0]
+    assert rec["conflict_files"] == "shared.py"
+    other_id = "slice-a" if rec["slice_id"] == "slice-b" else "slice-b"
+    assert rec["incoming_slices"] == other_id
+    assert f"Changes behavior for {rec['slice_id']}" in rec["stdin"]
+    assert f"Delivered implementation for {rec['slice_id']}" in rec["stdin"]
+    assert f"Changes behavior for {other_id}" in rec["stdin"]
+    assert f"Delivered implementation for {other_id}" in rec["stdin"]
+
+    # Current slice test runs first, then conflicting upstream slice test runs second.
+    executed_tests = test_log.read_text(encoding="utf-8").splitlines()
+    assert executed_tests == [rec["slice_id"], other_id]
+
+    assert any("merge conflict detected (shared.py)" in event for event in events)
+    assert any("conflict resolved & re-verified" in event for event in events)
+
+    from cw_loop.checkpoint import resolve_checkpoint_db_path
+
+    connection = sqlite3.connect(str(resolve_checkpoint_db_path(repo_root)))
+    try:
+        rows = connection.execute(
+            "SELECT slice_id, conflict_merged FROM slice_states WHERE run_id = ?",
+            (result.run_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    flags = {str(slice_id): bool(int(flag)) for slice_id, flag in rows}
+    assert flags[rec["slice_id"]] is True
+    assert flags[other_id] is False
+
+
+def test_runner_conflict_failure_rolls_back_escalates_without_autoretry_and_retry_succeeds(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    calls_log = tmp_path / "calls.jsonl"
+    agent_cmd = write_stub_agent(
+        tmp_path / "conflict_fail_agent.py",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+
+with open({str(calls_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"phase": phase, "slice_id": slice_id, "failure": os.environ.get("CW_LOOP_FAILURE_SUMMARY")}}) + "\\n")
+
+if phase == "design":
+    declared = "only_a.py" if slice_id == "slice-a" else "only_b.py"
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n\\n### Blast Radius\\n- `{{declared}}`\\n", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    failure_summary = os.environ.get("CW_LOOP_FAILURE_SUMMARY") or ""
+    if slice_id == "slice-a":
+        (worktree / "shared.py").write_text("VALUE = 1\\n", encoding="utf-8")
+        test_cmd = f"{{sys.executable}} -c \\"import sys; content = open('shared.py').read(); sys.exit(0 if 'KEEP_A' in content or 'VALUE = 1' in content else 1)\\""
+    else:
+        if "MERGE_REVERIFY_FAILED" in failure_summary:
+            (worktree / "shared.py").write_text("VALUE = 1\\nKEEP_A = True\\n", encoding="utf-8")
+        else:
+            (worktree / "shared.py").write_text("VALUE = 2\\n", encoding="utf-8")
+        test_cmd = f"{{sys.executable}} -c \\"import sys; sys.exit(0)\\""
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{
+        "status": "completed",
+        "build": {{"test_commands": [test_cmd]}},
+    }}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+elif phase == "merge_conflict":
+    # Intentionally break slice-a's assertion during conflict resolution -> upstream regression caught!
+    (worktree / "shared.py").write_text("VALUE = 999\\n", encoding="utf-8")
+""",
+    )
+
+    seen_interrupts: list[BuildInterruptContext] = []
+
+    def retry_once(ctx: BuildInterruptContext) -> BuildDecision:
+        seen_interrupts.append(ctx)
+        return BuildDecision(action=BuildDecisionAction.RETRY)
+
+    scope = build_run_scope(repo_root)
+    result = run_loop(scope, agent_cmd, approve_all, retry_once)
+    assert result.status == RunStatus.COMPLETED
+    assert len(seen_interrupts) == 1
+    assert "MERGE_REVERIFY_FAILED" in seen_interrupts[0].failure_summary
+    # Conflict failure must NOT consume automatic build retry before escalating.
+    assert seen_interrupts[0].build_attempts == 1
+
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    conflicted_id = seen_interrupts[0].slice_id
+    build_calls_for_conflicted = [c for c in calls if c["slice_id"] == conflicted_id and c["phase"] == "build"]
+    conflict_calls_for_conflicted = [c for c in calls if c["slice_id"] == conflicted_id and c["phase"] == "merge_conflict"]
+    assert len(conflict_calls_for_conflicted) == 1
+    assert len(build_calls_for_conflicted) == 2
+    assert "MERGE_REVERIFY_FAILED" in (build_calls_for_conflicted[1]["failure"] or "")
+
+    from cw_loop.checkpoint import resolve_checkpoint_db_path
+
+    connection = sqlite3.connect(str(resolve_checkpoint_db_path(repo_root)))
+    try:
+        rows = connection.execute(
+            "SELECT slice_id, conflict_merged FROM slice_states WHERE run_id = ?",
+            (result.run_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert all(int(flag) == 0 for _slice_id, flag in rows)

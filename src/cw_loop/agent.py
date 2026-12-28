@@ -10,22 +10,31 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from cw_loop.git_ops import (
+    STATE_JSON_RELATIVE_PATH,
+    IncomingSliceContext,
+    read_json_object_from_commit,
+)
 from cw_loop.scope import COMPLETED_STATUSES
 
 AGENT_CMD_ENV_VAR = "CW_LOOP_AGENT_CMD"
 FEEDBACK_ENV_VAR = "CW_LOOP_FEEDBACK"
 FAILURE_SUMMARY_ENV_VAR = "CW_LOOP_FAILURE_SUMMARY"
+CONFLICT_FILES_ENV_VAR = "CW_LOOP_CONFLICT_FILES"
+INCOMING_SLICES_ENV_VAR = "CW_LOOP_INCOMING_SLICES"
 ALLOWED_PLACEHOLDERS = frozenset({"phase", "slice_id", "worktree"})
 PLACEHOLDER_PATTERN = re.compile(r"\{([^{}]+)\}")
 DETAILS_BLOCK_PATTERN = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
 DEFAULT_DESIGN_SUMMARY_MAX_LINES = 20
 MAX_FAILURE_SUMMARY_LINES = 20
 MAX_FAILURE_SUMMARY_CHARS = 2000
+MAX_CONFLICT_CONTEXT_CHARS = 4000
 
 
 class AgentPhase(str, Enum):
     DESIGN = "design"
     BUILD = "build"
+    MERGE_CONFLICT = "merge_conflict"
 
 
 @dataclass(frozen=True)
@@ -38,6 +47,8 @@ class AgentInvocation:
     feedback: str | None = None
     failure_summary: str | None = None
     log_path: Path | None = None
+    conflict_files: tuple[str, ...] = ()
+    incoming_contexts: tuple[IncomingSliceContext, ...] = ()
 
 
 class AgentContractError(Exception):
@@ -338,10 +349,23 @@ def build_subprocess_environment(invocation: AgentInvocation) -> dict[str, str]:
             environment.pop(FAILURE_SUMMARY_ENV_VAR, None)
     else:
         environment.pop(FAILURE_SUMMARY_ENV_VAR, None)
+
+    if invocation.phase == AgentPhase.MERGE_CONFLICT:
+        environment[CONFLICT_FILES_ENV_VAR] = "\n".join(invocation.conflict_files)
+        incoming_ids: list[str] = []
+        for incoming_context in invocation.incoming_contexts:
+            incoming_ids.append(incoming_context.slice_id)
+        environment[INCOMING_SLICES_ENV_VAR] = ",".join(incoming_ids)
+    else:
+        environment.pop(CONFLICT_FILES_ENV_VAR, None)
+        environment.pop(INCOMING_SLICES_ENV_VAR, None)
     return environment
 
 
 def build_stdin_prompt(invocation: AgentInvocation) -> str:
+    if invocation.phase == AgentPhase.MERGE_CONFLICT:
+        return build_merge_conflict_prompt(invocation)
+
     slice_spec_path = f".cw/slices/{invocation.slice_id}/slice.md"
     if invocation.phase == AgentPhase.DESIGN:
         instruction = (
@@ -382,6 +406,203 @@ def build_stdin_prompt(invocation: AgentInvocation) -> str:
                 "and ensure all required CW artifacts are valid."
             )
     return "\n".join(lines) + "\n"
+
+
+def build_merge_conflict_prompt(invocation: AgentInvocation) -> str:
+    current_design_path = invocation.worktree_path / ".cw" / "slices" / invocation.slice_id / "design.md"
+    current_build_path = invocation.worktree_path / ".cw" / "slices" / invocation.slice_id / "build-design.md"
+    current_design_text = read_bounded_visible_text(current_design_path)
+    current_build_text = read_bounded_visible_text(current_build_path)
+
+    lines = [
+        f"Phase: {invocation.phase.value}",
+        f"Slice ID: {invocation.slice_id}",
+        f"Run Branch: {invocation.run_branch}",
+        "Conflicted Files:",
+    ]
+    for conflict_file in invocation.conflict_files:
+        lines.append(f"  - {conflict_file}")
+
+    lines.append(f"Current Slice Context ({invocation.slice_id}):")
+    lines.append(f"  [design.md]: {current_design_text}")
+    lines.append(f"  [build-design.md]: {current_build_text}")
+
+    lines.append("Incoming Conflicting Slice(s) on Run Branch:")
+    if len(invocation.incoming_contexts) == 0:
+        lines.append("  - (none identified)")
+    else:
+        for incoming_context in invocation.incoming_contexts:
+            incoming_design = format_bounded_visible_text(incoming_context.design_markdown)
+            incoming_build = format_bounded_visible_text(incoming_context.build_design_markdown)
+            lines.append(f"  - {incoming_context.slice_id}:")
+            lines.append(f"    [design.md]: {incoming_design}")
+            lines.append(f"    [build-design.md]: {incoming_build}")
+
+    lines.append("Instructions:")
+    lines.append(
+        "  - Resolve all Git merge conflicts in the worktree while preserving the intended behavior of both slices."
+    )
+    lines.append(
+        "  - Remove all conflict markers (<<<<<<<, =======, >>>>>>>) and ensure all CW artifacts remain valid."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def read_bounded_visible_text(file_path: Path) -> str:
+    if not file_path.is_file():
+        return "(not available)"
+    try:
+        raw_content = file_path.read_text(encoding="utf-8")
+    except OSError:
+        return "(not available)"
+    return format_bounded_visible_text(raw_content)
+
+
+def format_bounded_visible_text(raw_content: str) -> str:
+    visible_content = DETAILS_BLOCK_PATTERN.sub("", raw_content).strip()
+    if visible_content == "":
+        return "(not available)"
+    if len(visible_content) > MAX_CONFLICT_CONTEXT_CHARS:
+        return visible_content[:MAX_CONFLICT_CONTEXT_CHARS]
+    return visible_content
+
+
+def collect_reverification_test_commands(
+    repo_root: Path,
+    slice_head_sha: str,
+    slice_id: str,
+    current_run_head: str,
+    incoming_slice_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    slice_state_object = read_json_object_from_commit(repo_root, slice_head_sha, STATE_JSON_RELATIVE_PATH)
+    current_commands = extract_test_commands_from_state(slice_state_object, slice_id)
+    if len(current_commands) == 0:
+        raise AgentContractError(
+            "MERGE_REVERIFY_FAILED",
+            f"Slice '{slice_id}' is missing non-empty build.test_commands in {STATE_JSON_RELATIVE_PATH}.",
+        )
+
+    ordered_commands: list[str] = []
+    seen_commands: set[str] = set()
+    for command in current_commands:
+        if command not in seen_commands:
+            seen_commands.add(command)
+            ordered_commands.append(command)
+
+    if len(incoming_slice_ids) > 0:
+        upstream_state_object = read_json_object_from_commit(
+            repo_root,
+            current_run_head,
+            STATE_JSON_RELATIVE_PATH,
+        )
+        for incoming_slice_id in incoming_slice_ids:
+            upstream_commands = extract_test_commands_from_state(upstream_state_object, incoming_slice_id)
+            for command in upstream_commands:
+                if command not in seen_commands:
+                    seen_commands.add(command)
+                    ordered_commands.append(command)
+
+    return tuple(ordered_commands)
+
+
+def extract_test_commands_from_state(
+    state_object: dict[str, object] | None,
+    slice_id: str,
+) -> tuple[str, ...]:
+    if state_object is None:
+        return ()
+    raw_slices = state_object.get("slices")
+    if not isinstance(raw_slices, dict):
+        return ()
+    raw_slice_entry = raw_slices.get(slice_id)
+    if not isinstance(raw_slice_entry, dict):
+        return ()
+    raw_build_entry = raw_slice_entry.get("build")
+    if not isinstance(raw_build_entry, dict):
+        return ()
+    raw_commands = raw_build_entry.get("test_commands")
+    if not isinstance(raw_commands, list):
+        return ()
+
+    cleaned_commands: list[str] = []
+    for raw_command in raw_commands:
+        if not isinstance(raw_command, str):
+            return ()
+        cleaned_command = raw_command.strip()
+        if cleaned_command == "":
+            return ()
+        cleaned_commands.append(cleaned_command)
+    return tuple(cleaned_commands)
+
+
+def run_slice_verification_tests(
+    worktree_path: Path,
+    slice_id: str,
+    test_commands: tuple[str, ...],
+    log_path: Path | None = None,
+) -> None:
+    if len(test_commands) == 0:
+        raise AgentContractError(
+            "MERGE_REVERIFY_FAILED",
+            f"Slice '{slice_id}' has no re-verification test commands to run.",
+        )
+
+    for test_command in test_commands:
+        completed = subprocess.run(
+            test_command,
+            shell=True,
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        append_verification_log_entry(
+            log_path=log_path,
+            slice_id=slice_id,
+            test_command=test_command,
+            stdout_text=completed.stdout,
+            stderr_text=completed.stderr,
+            exit_code=completed.returncode,
+        )
+        if completed.returncode != 0:
+            failure_detail = format_agent_failure_detail(completed.stderr, completed.stdout)
+            if failure_detail != "":
+                detail_suffix = f": {failure_detail}"
+            else:
+                detail_suffix = ""
+            raise AgentContractError(
+                "MERGE_REVERIFY_FAILED",
+                (
+                    f"Re-verification test command failed for slice '{slice_id}' "
+                    f"after conflict resolution (exit code {completed.returncode}): {test_command}{detail_suffix}"
+                ),
+            )
+
+
+def append_verification_log_entry(
+    log_path: Path | None,
+    slice_id: str,
+    test_command: str,
+    stdout_text: str,
+    stderr_text: str,
+    exit_code: int,
+) -> None:
+    if log_path is None:
+        return
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    timestamp_iso = datetime.now(timezone.utc).isoformat()
+    log_block = (
+        f"=== [{timestamp_iso}] phase=merge_reverify slice={slice_id} ===\n"
+        f"--- command ---\n"
+        f"{test_command}\n"
+        f"--- stdout ---\n"
+        f"{stdout_text}\n"
+        f"--- stderr ---\n"
+        f"{stderr_text}\n"
+        f"--- exit_code={exit_code} ---\n"
+    )
+    with log_path.open("a", encoding="utf-8") as log_handle:
+        log_handle.write(log_block)
 
 
 def require_non_empty_file(

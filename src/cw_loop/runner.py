@@ -16,9 +16,11 @@ from cw_loop.agent import (
     AgentContractError,
     AgentInvocation,
     AgentPhase,
+    collect_reverification_test_commands,
     extract_design_summary,
     resolve_agent_command,
     run_headless_agent,
+    run_slice_verification_tests,
     verify_build_artifacts,
     verify_design_artifacts,
 )
@@ -42,6 +44,7 @@ from cw_loop.checkpoint import (
 )
 from cw_loop.git_ops import (
     GitOperationError,
+    MergeConflictContext,
     SliceWorktree,
     cleanup_slice_worktree,
     commit_and_merge_slice,
@@ -232,6 +235,7 @@ def execute_run_state(
 
     total_slices = len(ordered_slice_ids)
     deferred_slice_ids: set[str] = set()
+    merge_lock = threading.Lock()
     git_lock = threading.Lock()
     event_lock = threading.Lock()
 
@@ -319,6 +323,7 @@ def execute_run_state(
                 slice_position_by_id=slice_position_by_id,
                 total_slices=total_slices,
                 deferred_slice_ids=deferred_slice_ids,
+                merge_lock=merge_lock,
                 git_lock=git_lock,
                 event_lock=event_lock,
                 on_build_interrupt=on_build_interrupt,
@@ -347,6 +352,7 @@ def execute_run_state(
                     ordered_slice_ids=ordered_slice_ids,
                     slice_map=slice_map,
                     deferred_slice_ids=deferred_slice_ids,
+                    merge_lock=merge_lock,
                     git_lock=git_lock,
                     event_lock=event_lock,
                     on_build_interrupt=on_build_interrupt,
@@ -498,6 +504,7 @@ def execute_scheduled_build_waves(
     slice_position_by_id: dict[str, int],
     total_slices: int,
     deferred_slice_ids: set[str],
+    merge_lock: threading.Lock,
     git_lock: threading.Lock,
     event_lock: threading.Lock,
     on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
@@ -551,6 +558,7 @@ def execute_scheduled_build_waves(
             prepared_items=prepared_items,
             slice_map=slice_map,
             total_slices=total_slices,
+            merge_lock=merge_lock,
             git_lock=git_lock,
             event_lock=event_lock,
             on_event=on_event,
@@ -575,6 +583,7 @@ def execute_scheduled_build_waves(
                 ordered_slice_ids=ordered_slice_ids,
                 slice_map=slice_map,
                 deferred_slice_ids=deferred_slice_ids,
+                merge_lock=merge_lock,
                 git_lock=git_lock,
                 event_lock=event_lock,
                 on_build_interrupt=on_build_interrupt,
@@ -614,6 +623,7 @@ def run_build_wave_workers(
     prepared_items: list[PreparedBuildItem],
     slice_map: dict[str, SliceState],
     total_slices: int,
+    merge_lock: threading.Lock,
     git_lock: threading.Lock,
     event_lock: threading.Lock,
     on_event: Callable[[str], None] | None,
@@ -632,6 +642,7 @@ def run_build_wave_workers(
             allow_auto_retry=True,
             increment_first_attempt=(not item.is_resumed_building),
             initial_failure_summary=item.initial_failure_summary,
+            merge_lock=merge_lock,
             git_lock=git_lock,
             event_lock=event_lock,
             on_event=on_event,
@@ -656,6 +667,7 @@ def run_build_wave_workers(
                 True,
                 not item.is_resumed_building,
                 item.initial_failure_summary,
+                merge_lock,
                 git_lock,
                 event_lock,
                 on_event,
@@ -1064,6 +1076,7 @@ def handle_build_interrupt_loop(
     ordered_slice_ids: list[str],
     slice_map: dict[str, SliceState],
     deferred_slice_ids: set[str],
+    merge_lock: threading.Lock,
     git_lock: threading.Lock,
     event_lock: threading.Lock,
     on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
@@ -1112,6 +1125,7 @@ def handle_build_interrupt_loop(
                 allow_auto_retry=False,
                 increment_first_attempt=True,
                 initial_failure_summary=failure_summary,
+                merge_lock=merge_lock,
                 git_lock=git_lock,
                 event_lock=event_lock,
                 on_event=on_event,
@@ -1176,6 +1190,7 @@ def execute_build_with_retry(
     allow_auto_retry: bool,
     increment_first_attempt: bool,
     initial_failure_summary: str | None,
+    merge_lock: threading.Lock,
     git_lock: threading.Lock,
     event_lock: threading.Lock,
     on_event: Callable[[str], None] | None,
@@ -1267,22 +1282,75 @@ def execute_build_with_retry(
             save_slice_checkpoint(repo_root, run_id, failed_state)
             return failed_state
 
-        try:
-            with git_lock:
-                merged_commit = commit_and_merge_slice(
-                    repo_root,
-                    run_branch,
-                    current_worktree,
-                    required_artifacts,
-                )
-        except GitOperationError as error:
-            formatted_error = format_slice_error(error.code, error.message)
+        did_attempt_conflict_resolution = False
+
+        def resolve_conflict_with_agent(conflict_context: MergeConflictContext) -> None:
+            nonlocal did_attempt_conflict_resolution
+            did_attempt_conflict_resolution = True
+            joined_files = ", ".join(conflict_context.conflicted_files)
             emit_event_locked(
                 on_event,
                 event_lock,
                 f"[{slice_index}/{total_slices}] {slice_id}: "
-                f"build -> failed (attempt {attempt_number}: {formatted_error})",
+                f"merge conflict detected ({joined_files}) -> resolving with agent...",
             )
+            conflict_invocation = AgentInvocation(
+                phase=AgentPhase.MERGE_CONFLICT,
+                slice_id=slice_id,
+                worktree_path=conflict_context.worktree_path,
+                run_branch=run_branch,
+                repo_root=repo_root,
+                log_path=effective_log_path,
+                conflict_files=conflict_context.conflicted_files,
+                incoming_contexts=conflict_context.incoming_slices,
+            )
+            run_headless_agent(agent_cmd, conflict_invocation)
+
+        def reverify_merged_slice(conflict_context: MergeConflictContext, _final_head_sha: str) -> None:
+            verify_build_artifacts(conflict_context.worktree_path, slice_id)
+            incoming_ids: list[str] = []
+            for incoming_context in conflict_context.incoming_slices:
+                incoming_ids.append(incoming_context.slice_id)
+            test_commands = collect_reverification_test_commands(
+                repo_root=repo_root,
+                slice_head_sha=conflict_context.slice_head_sha,
+                slice_id=slice_id,
+                current_run_head=conflict_context.current_run_head,
+                incoming_slice_ids=tuple(incoming_ids),
+            )
+            run_slice_verification_tests(
+                worktree_path=conflict_context.worktree_path,
+                slice_id=slice_id,
+                test_commands=test_commands,
+                log_path=effective_log_path,
+            )
+
+        try:
+            with merge_lock:
+                merge_outcome = commit_and_merge_slice(
+                    repo_root,
+                    run_branch,
+                    current_worktree,
+                    required_artifacts,
+                    on_conflict_resolve=resolve_conflict_with_agent,
+                    on_conflict_reverify=reverify_merged_slice,
+                )
+        except (GitOperationError, AgentContractError) as error:
+            formatted_error = format_slice_error(error.code, error.message)
+            if did_attempt_conflict_resolution:
+                emit_event_locked(
+                    on_event,
+                    event_lock,
+                    f"[{slice_index}/{total_slices}] {slice_id}: "
+                    f"merge conflict resolution failed ({formatted_error}) -> rolled back merge",
+                )
+            else:
+                emit_event_locked(
+                    on_event,
+                    event_lock,
+                    f"[{slice_index}/{total_slices}] {slice_id}: "
+                    f"build -> failed (attempt {attempt_number}: {formatted_error})",
+                )
             failed_state = replace(
                 building_state,
                 status=SliceStatus.FAILED,
@@ -1304,17 +1372,26 @@ def execute_build_with_retry(
             worktree_path=None,
             slice_branch=None,
             base_commit=None,
-            merged_commit=merged_commit,
+            merged_commit=merge_outcome.merged_commit,
             error_code=None,
             error_message=None,
+            conflict_merged=merge_outcome.conflict_merged,
         )
         save_slice_checkpoint(repo_root, run_id, completed_state)
-        emit_event_locked(
-            on_event,
-            event_lock,
-            f"[{slice_index}/{total_slices}] {slice_id}: "
-            f"design -> approved | build -> ok (attempt {attempt_number}) | merged into {run_branch}",
-        )
+        if merge_outcome.conflict_merged:
+            emit_event_locked(
+                on_event,
+                event_lock,
+                f"[{slice_index}/{total_slices}] {slice_id}: "
+                f"conflict resolved & re-verified -> merged into {run_branch}",
+            )
+        else:
+            emit_event_locked(
+                on_event,
+                event_lock,
+                f"[{slice_index}/{total_slices}] {slice_id}: "
+                f"design -> approved | build -> ok (attempt {attempt_number}) | merged into {run_branch}",
+            )
         return completed_state
 
 

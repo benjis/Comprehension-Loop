@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
-from cw_loop.checkpoint import acquire_run_lock
+from cw_loop.checkpoint import acquire_run_lock, resolve_checkpoint_db_path
 from cw_loop.cli import format_scope_preview
 from cw_loop.scope import build_run_scope
 
@@ -544,3 +546,126 @@ elif phase == "build":
         log_file = Path(raw_log_path.strip())
         assert log_file.is_file()
         assert "NOISY_AGENT_OUTPUT_" in log_file.read_text(encoding="utf-8")
+
+
+def test_cli_auto_merge_conflict_resolution_and_failure_escalation(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root)
+
+    agent_script = tmp_path / "cli_conflict.py"
+    agent_script.write_text(
+        """
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+sys.stdout.write(f"RAW_CONFLICT_NOISE_{phase}_{slice_id}\\n")
+if phase == "design":
+    declared = "a.py" if slice_id == "slice-a" else "b.py"
+    (slice_dir / "design.md").write_text(f"# Design {slice_id}\\n\\n### Blast Radius\\n- `{declared}`\\n", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {slice_id}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({"schemaVersion": 1, "slice": slice_id}), encoding="utf-8")
+    val = "1" if slice_id == "slice-a" else "2"
+    (worktree / "shared.py").write_text(f"VALUE = {val}\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"schema_version": 1, "slices": {}}
+    state.setdefault("slices", {})[slice_id] = {
+        "status": "completed",
+        "build": {"test_commands": [f"{sys.executable} -c \\"import sys; sys.exit(0)\\""]},
+    }
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+elif phase == "merge_conflict":
+    (worktree / "shared.py").write_text("VALUE = 3\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    agent_cmd = f"{sys.executable} {agent_script}"
+
+    ok_result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin_text="a\na\n",
+    )
+    assert ok_result.returncode == 0
+    assert_english_only(ok_result.stdout)
+    assert "merge conflict detected (shared.py) -> resolving with agent..." in ok_result.stdout
+    assert "conflict resolved & re-verified -> merged into " in ok_result.stdout
+    assert "RAW_CONFLICT_NOISE_" not in ok_result.stdout
+
+    ok_conn = sqlite3.connect(str(resolve_checkpoint_db_path(repo_root)))
+    try:
+        ok_flags = sorted(
+            int(flag)
+            for (flag,) in ok_conn.execute("SELECT conflict_merged FROM slice_states").fetchall()
+        )
+    finally:
+        ok_conn.close()
+    assert ok_flags == [0, 1]
+
+    # Failure escalation path: missing build.test_commands -> fail-closed rollback + Build Failure Interrupt -> quit.
+    fail_repo = tmp_path / "fail_repo"
+    fail_repo.mkdir()
+    init_git_repo(fail_repo)
+    (fail_repo / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (fail_repo / ".cw").mkdir(parents=True, exist_ok=True)
+    (fail_repo / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(fail_repo, "slice-a")
+    write_slice(fail_repo, "slice-b")
+    commit_all(fail_repo)
+
+    no_tests_script = tmp_path / "cli_no_tests.py"
+    no_tests_script.write_text(
+        """
+import json, os
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+if phase == "design":
+    declared = "a.py" if slice_id == "slice-a" else "b.py"
+    (slice_dir / "design.md").write_text(f"# Design {slice_id}\\n\\n### Blast Radius\\n- `{declared}`\\n", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {slice_id}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({"schemaVersion": 1, "slice": slice_id}), encoding="utf-8")
+    val = "1" if slice_id == "slice-a" else "2"
+    (worktree / "shared.py").write_text(f"VALUE = {val}\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"schema_version": 1, "slices": {}}
+    state.setdefault("slices", {})[slice_id] = {"status": "completed"}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+elif phase == "merge_conflict":
+    (worktree / "shared.py").write_text("VALUE = 3\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fail_result = run_cli(
+        ["run", "--repo", str(fail_repo), "--yes", "--agent-cmd", f"{sys.executable} {no_tests_script}"],
+        stdin_text="a\na\nq\n",
+    )
+    assert fail_result.returncode == 0
+    assert_english_only(fail_result.stdout)
+    assert "rolled back merge" in fail_result.stdout
+    assert "Build Failure Interrupt:" in fail_result.stdout
+    assert "MERGE_REVERIFY_FAILED" in fail_result.stdout
+
+    fail_conn = sqlite3.connect(str(resolve_checkpoint_db_path(fail_repo)))
+    try:
+        fail_flags = [
+            int(flag)
+            for (flag,) in fail_conn.execute("SELECT conflict_merged FROM slice_states").fetchall()
+        ]
+    finally:
+        fail_conn.close()
+    assert fail_flags == [0, 0]
