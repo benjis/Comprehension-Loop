@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_slice": "loop-05-parallel-dispatch-and-blast-radius",
+  "active_slice": "loop-06-auto-merge-conflict-resolution",
   "slices": {
     "loop-01-scope-gate": {
       "slice_id": "loop-01-scope-gate",
@@ -182,6 +182,42 @@
         },
         "verified_at": "2026-12-28T22:49:38.791Z",
         "completed_at": "2026-12-28T22:51:48.416Z"
+      }
+    },
+    "loop-06-auto-merge-conflict-resolution": {
+      "slice_id": "loop-06-auto-merge-conflict-resolution",
+      "title": "06: 编排器驱动的自动合并冲突解决与重验",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-06-auto-merge-conflict-resolution/design.md",
+        "sha256": "6d619a3d20d415b8eb59b56f6994ce416f6a84a56d47f5e5ae314e95ecde4148",
+        "revision": 1,
+        "approved_at": "2026-12-28T23:04:32.031Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "345804ae3de7a963402dc673628d4e2e6efacf05",
+        "branch": "main",
+        "source_commit": "43eef90f575123862bb3c9239daa31ea5566a2c8",
+        "changed_files": [
+          "src/cw_loop/agent.py",
+          "src/cw_loop/checkpoint.py",
+          "src/cw_loop/git_ops.py",
+          "src/cw_loop/runner.py",
+          "tests/test_checkpoint.py",
+          "tests/test_cli.py",
+          "tests/test_runner.py"
+        ],
+        "build_design_path": ".cw/slices/loop-06-auto-merge-conflict-resolution/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 9,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T23:13:59.036Z",
+        "completed_at": "2026-12-28T23:16:26.482Z"
       }
     }
   }

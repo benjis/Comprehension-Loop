@@ -1,0 +1,748 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-06-auto-merge-conflict-resolution",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "When a completed Slice hits real code merge conflicts against Run Branch, gather design and build-design context from both sides and drive the headless Coding Agent in the isolated worktree to automatically resolve the conflicts."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "After conflict resolution, verify no conflict markers remain, finalize the local merge commit, and mandatorily re-run deterministic CW artifact checks and tests before advancing Run Branch."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "If automatic conflict resolution or mandatory re-verification fails, cleanly roll back the merge without polluting Run Branch and escalate to a human Interrupt."
+    },
+    {
+      "id": "R4",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Persist a conflict_merged flag in the SQLite checkpoint for Slices that succeeded through automatic code conflict resolution so loop-07 Run Summary can highlight them."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "On real code merge conflicts against an advanced Run Branch, pre-merge any concurrent .cw/state.json conflict deterministically, collect design.md and build-design.md from the current Slice and conflicting upstream Slices in base_commit..current_run_head, and invoke the headless Coding Agent with phase=merge_conflict while logging to the Slice log file."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Enforce strict post-resolution ordering: scan conflicted files for leftover conflict markers, finalize the local merge commit in the isolated worktree (checking --diff-filter=U empty or clean working tree if self-committed) and verify dual ancestry, then verify CW artifacts and .cw/state.json preservation and re-run current Slice build.test_commands (fail-closed) plus deduplicated conflicting upstream build.test_commands before atomically updating Run Branch."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Attempt automatic conflict resolution and re-verification once per conflict; on any failure, roll back the merge in the worktree (keeping Run Branch untouched), clean up the worktree, skip automatic build retry, mark the Slice FAILED, and escalate to human Interrupt without blocking independent sibling Slices."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Set conflict_merged=true in the checkpoint only when real code conflicts were automatically resolved by the agent and passed all re-verification checks; never set it for clean merges or .cw/state.json-only deterministic merges."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When code files and .cw/state.json conflict together, deterministically merge and stage .cw/state.json first, pass only code conflict paths to the agent, and verify both current and upstream Slice entries remain intact in .cw/state.json after resolution."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When slices.<slice_id>.build.test_commands is missing or empty in the pre-merge commit, fail closed with MERGE_REVERIFY_FAILED, cleanly roll back the merge, and escalate to human Interrupt."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "If the agent self-commits the merge, accept HEAD only when working tree is clean (git status --porcelain empty), dual ancestry holds, no conflict markers remain, and all re-verification passes; if dirty changes remain or the agent aborted the merge, fail and reset --hard to slice_head_sha."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When the engineer chooses retry (t) at the escalated Interrupt, recreate a clean worktree from the latest Run Branch (already containing the conflicting incoming Slice) and rebuild with the conflict failure summary."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Serialize merge, conflict resolution, re-verification, and Run Branch ref updates with a dedicated merge_lock so parallel wave siblings cannot advance Run Branch mid-resolution without blocking unrelated worktree cleanup."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Bound automatic conflict resolution and re-verification to 1 attempt per merge conflict before rolling back and escalating to human Interrupt."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Use current Slice build.test_commands from slice_head_sha:.cw/state.json as mandatory (fail-closed) and append deduplicated conflicting upstream Slice build.test_commands from current_run_head:.cw/state.json to catch upstream regressions."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Reuse existing BuildInterruptContext and its interactive menu (retry/skip/defer/abort/quit) for escalated merge conflict failures, distinguishing them via error code and failure summary."
+    },
+    {
+      "id": "T4",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Add AgentPhase.MERGE_CONFLICT ('merge_conflict') with CW_LOOP_CONFLICT_FILES, CW_LOOP_INCOMING_SLICES, and structured stdin context as an explicit external phase contract."
+    },
+    {
+      "id": "T5",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Add idempotent conflict_merged INTEGER NOT NULL DEFAULT 0 column to slice_states (keeping schema_version = 1) so loop-07 can unambiguously identify auto-conflict-merged Slices."
+    },
+    {
+      "id": "src/cw_loop/agent.py#AgentPhase",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#AgentPhase"
+    },
+    {
+      "id": "src/cw_loop/agent.py#AgentInvocation",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#AgentInvocation"
+    },
+    {
+      "id": "src/cw_loop/agent.py#build_subprocess_environment",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#build_subprocess_environment"
+    },
+    {
+      "id": "src/cw_loop/agent.py#build_stdin_prompt",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#build_stdin_prompt"
+    },
+    {
+      "id": "src/cw_loop/agent.py#build_merge_conflict_prompt",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#build_merge_conflict_prompt"
+    },
+    {
+      "id": "src/cw_loop/agent.py#collect_reverification_test_commands",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#collect_reverification_test_commands"
+    },
+    {
+      "id": "src/cw_loop/agent.py#run_slice_verification_tests",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#run_slice_verification_tests"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#SliceState",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#SliceState"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#save_slice_checkpoint"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#ensure_slice_states_columns"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#fetch_slice_states",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#fetch_slice_states"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#IncomingSliceContext",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#IncomingSliceContext"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#MergeConflictContext",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#MergeConflictContext"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#MergeOutcome",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#MergeOutcome"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#commit_and_merge_slice"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#verify_no_conflict_markers",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#verify_no_conflict_markers"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#collect_incoming_slice_contexts",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#collect_incoming_slice_contexts"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#collect_incoming_slice_ids",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#collect_incoming_slice_ids"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#finalize_resolved_merge_commit",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#finalize_resolved_merge_commit"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#verify_dual_merge_ancestry",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#verify_dual_merge_ancestry"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#verify_state_json_preserved",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#verify_state_json_preserved"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#rollback_failed_merge",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#rollback_failed_merge"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#premerge_and_stage_state_json",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#premerge_and_stage_state_json"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_run_state",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_run_state"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_build_with_retry",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_build_with_retry"
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column"
+    },
+    {
+      "id": "tests/test_runner.py#test_verify_no_conflict_markers_checks_text_files_and_skips_deleted_or_binary",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_verify_no_conflict_markers_checks_text_files_and_skips_deleted_or_binary"
+    },
+    {
+      "id": "tests/test_runner.py#test_collect_reverification_test_commands_dedups_and_fails_closed",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_collect_reverification_test_commands_dedups_and_fails_closed"
+    },
+    {
+      "id": "tests/test_runner.py#test_run_slice_verification_tests_logs_output_and_raises_on_failure",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_run_slice_verification_tests_logs_output_and_raises_on_failure"
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify"
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_code_conflict_edge_cases_and_clean_rollback",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_git_ops_code_conflict_edge_cases_and_clean_rollback"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_conflict_failure_rolls_back_escalates_without_autoretry_and_retry_succeeds",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_conflict_failure_rolls_back_escalates_without_autoretry_and_retry_succeeds"
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict"
+    }
+  ],
+  "edges": [
+    {
+      "from": "R1",
+      "to": "D1",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "EC1",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R1",
+      "to": "EC5",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R1",
+      "to": "T4",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "D2",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC2",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC3",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "T2",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R3",
+      "to": "D3",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R3",
+      "to": "EC4",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R3",
+      "to": "T1",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R3",
+      "to": "T3",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R4",
+      "to": "D4",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R4",
+      "to": "T5",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/git_ops.py#IncomingSliceContext",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/git_ops.py#MergeConflictContext",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/git_ops.py#collect_incoming_slice_contexts",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/git_ops.py#collect_incoming_slice_ids",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/agent.py#AgentPhase",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/agent.py#AgentInvocation",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/agent.py#build_subprocess_environment",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/agent.py#build_stdin_prompt",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/agent.py#build_merge_conflict_prompt",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/git_ops.py#verify_no_conflict_markers",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/git_ops.py#finalize_resolved_merge_commit",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/git_ops.py#verify_dual_merge_ancestry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/git_ops.py#verify_state_json_preserved",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/agent.py#collect_reverification_test_commands",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/agent.py#run_slice_verification_tests",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/git_ops.py#rollback_failed_merge",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/git_ops.py#MergeOutcome",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/checkpoint.py#SliceState",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/checkpoint.py#fetch_slice_states",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/git_ops.py#premerge_and_stage_state_json",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/git_ops.py#verify_state_json_preserved",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/agent.py#collect_reverification_test_commands",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/agent.py#run_slice_verification_tests",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/git_ops.py#finalize_resolved_merge_commit",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/git_ops.py#verify_dual_merge_ancestry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/git_ops.py#rollback_failed_merge",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/runner.py#execute_run_state",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "R1",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R2",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "tests/test_runner.py#test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_verify_no_conflict_markers_checks_text_files_and_skips_deleted_or_binary",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_collect_reverification_test_commands_dedups_and_fails_closed",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_run_slice_verification_tests_logs_output_and_raises_on_failure",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_edge_cases_and_clean_rollback",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_runner.py#test_runner_conflict_failure_rolls_back_escalates_without_autoretry_and_retry_succeeds",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_runner.py#test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_resolution_premerges_state_and_commits_before_reverify",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_edge_cases_and_clean_rollback",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_runner.py#test_collect_reverification_test_commands_dedups_and_fails_closed",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_runner.py#test_git_ops_code_conflict_edge_cases_and_clean_rollback",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_runner.py#test_runner_conflict_failure_rolls_back_escalates_without_autoretry_and_retry_succeeds",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_runner.py#test_runner_auto_resolves_real_merge_conflict_runs_both_tests_and_persists_flag",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_cli.py#test_cli_auto_merge_conflict_resolution_and_failure_escalation",
+      "relation": "verified_by"
+    }
+  ]
+}
