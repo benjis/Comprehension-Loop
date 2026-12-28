@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_slice": "loop-06-auto-merge-conflict-resolution",
+  "active_slice": "loop-07-status-and-run-summary",
   "slices": {
     "loop-01-scope-gate": {
       "slice_id": "loop-01-scope-gate",
@@ -218,6 +218,41 @@
         },
         "verified_at": "2026-12-28T23:13:59.036Z",
         "completed_at": "2026-12-28T23:16:26.482Z"
+      }
+    },
+    "loop-07-status-and-run-summary": {
+      "slice_id": "loop-07-status-and-run-summary",
+      "title": "07: Run 状态查询与收尾 Run Summary",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-07-status-and-run-summary/design.md",
+        "sha256": "db481fa6aa9ad58bdb98142d40c3ba18a78cd4f7cad2c9c0432252e255c59987",
+        "revision": 1,
+        "approved_at": "2026-12-28T23:27:39.795Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "441f7f870862764b415fbef09ef01f70711eb7f9",
+        "branch": "main",
+        "source_commit": "eb56050431291b28c92ae109e9c89a2ab7982b0b",
+        "changed_files": [
+          "src/cw_loop/checkpoint.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/summary.py",
+          "tests/test_checkpoint.py",
+          "tests/test_cli.py",
+          "tests/test_summary.py"
+        ],
+        "build_design_path": ".cw/slices/loop-07-status-and-run-summary/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 9,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T23:37:28.240Z",
+        "completed_at": "2026-12-28T23:38:21.516Z"
       }
     }
   }

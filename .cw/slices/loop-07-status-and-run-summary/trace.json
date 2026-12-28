@@ -1,0 +1,804 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-07-status-and-run-summary",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "While a foreground Run is running or paused, allow querying the active Run or historical Run list from another terminal in read-only mode to view dependency progress, per-Slice status, pending Interrupts, and per-Slice log paths without interfering with the foreground process."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "When a Run finishes, output a concise Run Summary listing the Run Branch and final status of all Slices, highlighting Slices with high fan-in hotspots, automatic conflict merges, or implementation-time design drift."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Provide direct on-demand code walkthrough guidance for highlighted Slices in the Run Summary without automatically running walkthroughs or auto-merging the Run Branch into main."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "cw-loop status operates strictly read-only: never acquires foreground exclusive locks, never creates or mutates SQLite checkpoints or lock files, and never switches or modifies the Git working tree."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Display all Slices in topological order with status, blocked_by, and log paths, marking pending Slices blocked by failed upstream Slices as blocked, and aggregate pending Interrupts (awaiting_design_approval/failed) only for non-terminal Runs (terminal Runs report 0 pending)."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "For terminal Runs (completed/aborted), read-only extract three highlight signals per completed Slice: high fan-in hotspots (design_count >= 2 or requirement_count >= 2 in trace.json, top 3), conflict_merged from SQLite, and design-drift (trace.json origin=build-delta or non-empty Structural Delta in build-design.md)."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Order highlighted Slices by signal count descending (then topological order), print on-demand /cw-walkthrough guidance for each, never auto-trigger walkthrough or merge to main, and keep all CLI stdout English-only."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When no checkpoint database exists yet, cw-loop status and status --all print no recorded runs and exit 0 without creating .git/cw-loop/; specifying a run_id prints RUN_NOT_FOUND and exits 1."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Whenever non-blocking lock probe shows is_active_locked=true (whether persisted status is running or paused), mark the Run active and hide the cw-loop resume hint; only show resumable and resume command when unlocked and non-terminal."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When a Run is aborted with partially merged Slices, still render Run Summary for all Slices and compute highlights for merged Slices while keeping the Run aborted headline and exit code 2."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When a historical Run Branch is deleted or trace.json is missing/corrupt, fall back to merged_commit and degrade gracefully without crashing, preserving checkpoint conflict_merged and noting a non-fatal warning."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When no Slice triggers any highlight signal at Run completion, still print Run Branch and final status table and state no high-risk signals detected without an unnecessary walkthrough list."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Compute high fan-in hotspots independently per Slice from each Slice's trace.json using CW's >= 2 designs or requirements threshold (top 3 per Slice), without cross-Slice aggregation."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Detect implementation-time design drift from both trace.json origin=build-delta nodes and non-empty Structural Delta sections in build-design.md (after filtering common no-delta declarations)."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Emit portable text-only walkthrough guidance referencing git checkout <run_branch> and /cw-walkthrough --slice <slice-id> without coupling to host-specific CW skill paths."
+    },
+    {
+      "id": "T4",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Expose a single cw-loop status [RUN_ID] [--repo PATH] [--all] read-only subcommand and fixed === Run Summary === terminal block as the external CLI contract."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#RunState",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#RunState",
+      "summary": "Frozen dataclass extended with created_at and updated_at metadata fields."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "summary": "Loads latest or specified RunState in strict read-only SQLite mode without creating files."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "summary": "Lists all recorded RunStates ordered by updated_at descending without mutating disk state."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#open_readonly_checkpoint_connection",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#open_readonly_checkpoint_connection",
+      "summary": "Opens SQLite with mode=ro, busy_timeout, query_only, and safe immutable=1 fallback when unlocked."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "summary": "Probes an active Run lock read-only via LOCK_SH | LOCK_NB without creating lock files."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#has_any_active_run_lock",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#has_any_active_run_lock",
+      "summary": "Checks whether any lock file in checkpoint dir currently holds an active exclusive lock."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#fetch_slice_states_readonly",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#fetch_slice_states_readonly",
+      "summary": "Reads slice_states rows tolerating missing legacy columns without altering schema."
+    },
+    {
+      "id": "src/cw_loop/summary.py#inspect_run_status",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#inspect_run_status",
+      "summary": "Aggregates read-only RunStatusSnapshot with lock state, effective statuses, interrupts, and terminal summary."
+    },
+    {
+      "id": "src/cw_loop/summary.py#build_run_summary",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#build_run_summary",
+      "summary": "Computes per-Slice summary entries and prioritized highlights from Run Branch or merged_commit."
+    },
+    {
+      "id": "src/cw_loop/summary.py#parse_trace_signals",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#parse_trace_signals",
+      "summary": "Validates trace.json schema v1 and extracts top-3 high fan-in hotspots plus build-delta node IDs."
+    },
+    {
+      "id": "src/cw_loop/summary.py#has_substantive_structural_delta",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#has_substantive_structural_delta",
+      "summary": "Detects non-empty Structural Delta / \u7ed3\u6784\u504f\u5dee content after filtering comments, headers, and no-delta lines."
+    },
+    {
+      "id": "src/cw_loop/summary.py#compute_effective_slice_statuses",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#compute_effective_slice_statuses",
+      "summary": "Marks pending Slices transitively downstream of failed Slices as blocked for display."
+    },
+    {
+      "id": "src/cw_loop/summary.py#collect_pending_interrupts",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#collect_pending_interrupts",
+      "summary": "Collects awaiting_design_approval and failed Interrupts only for non-terminal Runs."
+    },
+    {
+      "id": "src/cw_loop/summary.py#format_run_status",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#format_run_status",
+      "summary": "Renders English-only Run status view, hiding resume hints while active-locked and attaching terminal summary."
+    },
+    {
+      "id": "src/cw_loop/summary.py#format_run_list",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#format_run_list",
+      "summary": "Renders English-only summary table of all recorded Runs with lock status and pending interrupt counts."
+    },
+    {
+      "id": "src/cw_loop/summary.py#format_run_summary",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/summary.py#format_run_summary",
+      "summary": "Renders === Run Summary === block with highlights, warnings, no-signal note, and walkthrough guidance."
+    },
+    {
+      "id": "src/cw_loop/cli.py#execute_status_command",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#execute_status_command",
+      "summary": "Handles cw-loop status flag validation, read-only queries, error codes, and stdout rendering."
+    },
+    {
+      "id": "src/cw_loop/cli.py#render_run_outcome",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#render_run_outcome",
+      "summary": "Appends Run Summary to completed (exit 0) and aborted (exit 2) headlines without altering existing format."
+    },
+    {
+      "id": "src/cw_loop/cli.py#build_terminal_summary_text",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#build_terminal_summary_text",
+      "summary": "Fetches read-only terminal summary text for a finished Run without risking headline failure."
+    },
+    {
+      "id": "src/cw_loop/cli.py#build_argument_parser",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#build_argument_parser",
+      "summary": "Registers cw-loop status [RUN_ID] [--repo PATH] [--all] CLI subcommand."
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "summary": "Verifies empty repo stays untouched, RUN_NOT_FOUND raises, and legacy columns default without ALTER TABLE."
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "summary": "Verifies concurrent WAL read/write under lock, non-writing lock probe, and 0o555 immutable fallback."
+    },
+    {
+      "id": "tests/test_summary.py#test_parse_trace_signals_hotspots_top3_and_build_deltas",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_parse_trace_signals_hotspots_top3_and_build_deltas",
+      "summary": "Verifies hotspot counting, ranking, top-3 cap, and build-delta node extraction."
+    },
+    {
+      "id": "tests/test_summary.py#test_parse_trace_signals_handles_invalid_schema_and_non_dict",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_parse_trace_signals_handles_invalid_schema_and_non_dict",
+      "summary": "Verifies non-fatal warnings for unsupported schemaVersion and malformed nodes arrays."
+    },
+    {
+      "id": "tests/test_summary.py#test_has_substantive_structural_delta_filters_no_delta_variants",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_has_substantive_structural_delta_filters_no_delta_variants",
+      "summary": "Verifies EN/ZH no-delta variants return False and real delta rows return True."
+    },
+    {
+      "id": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "summary": "Verifies deleted Run Branch fallback to merged_commit, corrupt trace warning, priority order, and walkthrough hints."
+    },
+    {
+      "id": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "summary": "Verifies no-signal message omits walkthrough list and missing commit produces warning."
+    },
+    {
+      "id": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "summary": "Verifies blocked status derivation, active lock hiding resume hint, unlocked resume hint, and aborted 0 pending."
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_status_empty_repo_errors_and_conflict_flags",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_status_empty_repo_errors_and_conflict_flags",
+      "summary": "E2E checks for empty repo exit 0 without creating .git/cw-loop, RUN_NOT_FOUND, --all conflict exit 2, and NOT_A_GIT_REPO."
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "summary": "E2E concurrent status and status --all while foreground holds Design Interrupt lock, followed by clean Run Summary."
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run",
+      "summary": "E2E verification of hotspot, conflict-merged, design-drift, walkthrough guidance, untouched main, replay, and aborted Run Summary."
+    }
+  ],
+  "edges": [
+    {
+      "from": "R1",
+      "to": "D1",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "D2",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "EC1",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R1",
+      "to": "EC2",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R1",
+      "to": "T4",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "D3",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC3",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC4",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC5",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "T1",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "T2",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "T4",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R3",
+      "to": "D4",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R3",
+      "to": "EC5",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R3",
+      "to": "T3",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#open_readonly_checkpoint_connection",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#has_any_active_run_lock",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#fetch_slice_states_readonly",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/checkpoint.py#RunState",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/summary.py#inspect_run_status",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/summary.py#compute_effective_slice_statuses",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/summary.py#collect_pending_interrupts",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/summary.py#format_run_status",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/summary.py#format_run_list",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/summary.py#build_run_summary",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/summary.py#parse_trace_signals",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/summary.py#has_substantive_structural_delta",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/summary.py#build_run_summary",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/summary.py#format_run_summary",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/cli.py#render_run_outcome",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/cli.py#build_terminal_summary_text",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/cli.py#execute_status_command",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/summary.py#inspect_run_status",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/summary.py#format_run_status",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/summary.py#inspect_run_status",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/summary.py#collect_pending_interrupts",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/cli.py#render_run_outcome",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/summary.py#build_run_summary",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/summary.py#parse_trace_signals",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/summary.py#format_run_summary",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "R1",
+      "to": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R1",
+      "to": "tests/test_cli.py#test_cli_status_empty_repo_errors_and_conflict_flags",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R2",
+      "to": "tests/test_cli.py#test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_summary.py#test_parse_trace_signals_hotspots_top3_and_build_deltas",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_summary.py#test_has_substantive_structural_delta_filters_no_delta_variants",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_cli.py#test_cli_status_empty_repo_errors_and_conflict_flags",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_cli.py#test_cli_run_summary_highlights_hotspot_conflict_drift_and_aborted_run",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_summary.py#test_parse_trace_signals_handles_invalid_schema_and_non_dict",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_cli.py#test_cli_status_concurrent_active_run_and_history_list",
+      "relation": "verified_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#RunState",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#RunState",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#load_run_state_readonly",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#list_runs_readonly",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#open_readonly_checkpoint_connection",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#is_run_currently_locked",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#has_any_active_run_lock",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_wal_concurrent_read_and_readonly_dir_fallback",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#fetch_slice_states_readonly",
+      "to": "tests/test_checkpoint.py#test_checkpoint_readonly_queries_never_create_db_and_handle_legacy_columns",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#inspect_run_status",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#build_run_summary",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#build_run_summary",
+      "to": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#parse_trace_signals",
+      "to": "tests/test_summary.py#test_parse_trace_signals_hotspots_top3_and_build_deltas",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#parse_trace_signals",
+      "to": "tests/test_summary.py#test_parse_trace_signals_handles_invalid_schema_and_non_dict",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#parse_trace_signals",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#has_substantive_structural_delta",
+      "to": "tests/test_summary.py#test_has_substantive_structural_delta_filters_no_delta_variants",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#has_substantive_structural_delta",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#compute_effective_slice_statuses",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#collect_pending_interrupts",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#format_run_status",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#format_run_list",
+      "to": "tests/test_summary.py#test_format_run_status_active_lock_and_terminal_zero_interrupts",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#format_run_summary",
+      "to": "tests/test_summary.py#test_build_run_summary_branch_fallback_corrupt_trace_and_priority_order",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/summary.py#format_run_summary",
+      "to": "tests/test_summary.py#test_build_run_summary_no_signals_and_missing_commit_warning",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/cli.py#build_argument_parser",
+      "relation": "implemented_by"
+    }
+  ]
+}
