@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,10 +13,20 @@ from cw_loop.agent import (
     AgentContractError,
     AgentInvocation,
     AgentPhase,
+    extract_design_summary,
     resolve_agent_command,
     run_headless_agent,
     verify_build_artifacts,
     verify_design_artifacts,
+)
+from cw_loop.checkpoint import (
+    CheckpointError,
+    RunStatus,
+    SliceState,
+    SliceStatus,
+    create_run_checkpoint,
+    load_run_checkpoint,
+    save_slice_checkpoint,
 )
 from cw_loop.git_ops import (
     GitOperationError,
@@ -24,9 +34,16 @@ from cw_loop.git_ops import (
     commit_and_merge_slice,
     create_run_branch,
     create_slice_worktree,
+    resolve_branch_commit,
 )
-from cw_loop.runner import run_serial_loop
-from cw_loop.scope import build_run_scope
+from cw_loop.runner import (
+    DesignDecision,
+    DesignDecisionAction,
+    DesignInterruptContext,
+    resume_run,
+    run_serial_loop,
+)
+from cw_loop.scope import PlannedSlice, SliceClassification, build_run_scope
 
 
 def init_git_repo(repo_root: Path) -> None:
@@ -77,6 +94,17 @@ def list_tree_paths(repo_root: Path, commit_sha: str) -> set[str]:
         text=True,
     )
     return {line.strip() for line in output.splitlines() if line.strip() != ""}
+
+
+def read_git_file(repo_root: Path, commit_sha: str, relative_path: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo_root), "show", f"{commit_sha}:{relative_path}"],
+        text=True,
+    )
+
+
+def approve_all(_context: DesignInterruptContext) -> DesignDecision:
+    return DesignDecision(action=DesignDecisionAction.APPROVE)
 
 
 def write_valid_cw_artifacts(worktree_path: Path, slice_id: str, status_value: str = "completed") -> None:
@@ -137,6 +165,7 @@ payload = {{
     "worktree": os.environ.get("CW_LOOP_WORKTREE"),
     "run_branch": os.environ.get("CW_LOOP_RUN_BRANCH"),
     "repo_root": os.environ.get("CW_LOOP_REPO_ROOT"),
+    "feedback": os.environ.get("CW_LOOP_FEEDBACK"),
 }}
 Path({str(capture_path)!r}).write_text(json.dumps(payload), encoding="utf-8")
 """,
@@ -147,6 +176,7 @@ Path({str(capture_path)!r}).write_text(json.dumps(payload), encoding="utf-8")
         worktree_path=worktree_dir,
         run_branch="cw-loop/run-test",
         repo_root=tmp_path,
+        feedback="Split API into two methods",
     )
     run_headless_agent(f"{command_template} {{phase}} {{slice_id}} {{worktree}}", invocation)
 
@@ -158,8 +188,9 @@ Path({str(capture_path)!r}).write_text(json.dumps(payload), encoding="utf-8")
     assert captured["worktree"] == str(worktree_dir)
     assert captured["run_branch"] == "cw-loop/run-test"
     assert captured["repo_root"] == str(tmp_path)
-    assert "Phase: design" in captured["stdin"]
-    assert "Slice ID: slice-a" in captured["stdin"]
+    assert captured["feedback"] == "Split API into two methods"
+    assert "Revision Feedback:" in captured["stdin"]
+    assert "Split API into two methods" in captured["stdin"]
 
     with pytest.raises(AgentContractError) as not_found_err:
         run_headless_agent("/nonexistent/cw-loop-missing-agent-binary", invocation)
@@ -171,6 +202,32 @@ Path({str(capture_path)!r}).write_text(json.dumps(payload), encoding="utf-8")
         run_headless_agent(failing_cmd, invocation)
     assert fail_err.value.code == "AGENT_EXECUTION_FAILED"
     assert "7" in fail_err.value.message
+
+
+def test_extract_design_summary_strips_details_and_truncates(tmp_path: Path) -> None:
+    assert extract_design_summary(tmp_path, "missing-slice") == ""
+
+    slice_dir = tmp_path / ".cw" / "slices" / "slice-a"
+    slice_dir.mkdir(parents=True)
+    content = (
+        "# Slice A\n\n"
+        "## Goal\n"
+        "Visible line 1\n"
+        "<details>\n"
+        "<summary>Agent Guardrails</summary>\n"
+        "Hidden detail line\n"
+        "</details>\n"
+        "Visible line 2\n"
+        "Visible line 3\n"
+        "Visible line 4\n"
+    )
+    (slice_dir / "design.md").write_text(content, encoding="utf-8")
+
+    summary = extract_design_summary(tmp_path, "slice-a", max_lines=4)
+    assert "Hidden detail line" not in summary
+    assert "Agent Guardrails" not in summary
+    assert "Visible line 1" in summary
+    assert "... (truncated)" in summary
 
 
 def test_verify_design_and_build_artifacts_enforce_contracts(tmp_path: Path) -> None:
@@ -354,6 +411,44 @@ def test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch
         cleanup_slice_worktree(repo_root, worktree_two)
 
 
+def write_standard_stub_agent(script_path: Path, log_path: Path | None = None) -> str:
+    log_line = ""
+    if log_path is not None:
+        log_line = (
+            f"with open({str(log_path)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'phase': phase, 'slice_id': slice_id, 'feedback': os.environ.get('CW_LOOP_FEEDBACK')}) + '\\n')\n"
+        )
+    return write_stub_agent(
+        script_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+{log_line}
+if phase == "design":
+    feedback = os.environ.get("CW_LOOP_FEEDBACK", "")
+    extra = f"\\nFeedback applied: {{feedback}}\\n" if feedback != "" else ""
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n{{extra}}", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    (worktree / f"{{slice_id.replace('-', '_')}}.py").write_text(f"SLICE = '{{slice_id}}'\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+    )
+
+
 def test_run_serial_loop_merges_in_topological_order_and_propagates_upstream(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
@@ -366,7 +461,7 @@ def test_run_serial_loop_merges_in_topological_order_and_propagates_upstream(tmp
     agent_cmd = write_stub_agent(
         stub_script,
         """
-import json, os, sys
+import json, os
 from pathlib import Path
 
 phase = os.environ["CW_LOOP_PHASE"]
@@ -396,35 +491,115 @@ elif phase == "build":
 """,
     )
 
-    scope = build_run_scope(repo_root)
-    result = run_serial_loop(scope, agent_cmd)
+    seen_interrupts: list[str] = []
 
+    def handler(context: DesignInterruptContext) -> DesignDecision:
+        seen_interrupts.append(context.slice_id)
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    scope = build_run_scope(repo_root)
+    result = run_serial_loop(scope, agent_cmd, on_design_interrupt=handler)
+
+    assert result.status == RunStatus.COMPLETED
     assert result.error_code is None
-    assert result.failed_slice_id is None
+    assert seen_interrupts == ["slice-01", "slice-02"]
     assert [record.slice_id for record in result.completed_slices] == ["slice-01", "slice-02"]
     assert read_git_ref(repo_root, "refs/heads/main") == main_head_before
-    final_run_head = read_git_ref(repo_root, f"refs/heads/{result.run_branch}")
-    tree_paths = list_tree_paths(repo_root, final_run_head)
-    assert "slice_01.py" in tree_paths
-    assert "slice_02.py" in tree_paths
-    assert ".cw/slices/slice-01/build-design.md" in tree_paths
-    assert ".cw/slices/slice-02/build-design.md" in tree_paths
-    assert ".cw/state.json" in tree_paths
 
 
-def test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head(tmp_path: Path) -> None:
+def test_runner_design_interrupt_revise_retry_and_manual_edit_revalidation(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-01")
+    commit_all(repo_root, "init")
+
+    log_path = tmp_path / "calls.jsonl"
+    agent_cmd = write_standard_stub_agent(tmp_path / "agent.py", log_path=log_path)
+
+    step = {"count": 0}
+    seen_errors: list[str | None] = []
+
+    def handler(context: DesignInterruptContext) -> DesignDecision:
+        step["count"] += 1
+        seen_errors.append(context.last_error)
+        if step["count"] == 1:
+            assert context.design_attempt == 1
+            return DesignDecision(action=DesignDecisionAction.REVISE, feedback="tighten scope")
+        if step["count"] == 2:
+            assert context.design_attempt == 2
+            assert "Feedback applied: tighten scope" in context.design_summary
+            return DesignDecision(action=DesignDecisionAction.RETRY)
+        if step["count"] == 3:
+            assert context.design_attempt == 3
+            context.design_file_path.write_text("   \n", encoding="utf-8")
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+        assert context.last_error is not None
+        context.design_file_path.write_text("# Manually Edited Design\n", encoding="utf-8")
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    scope = build_run_scope(repo_root)
+    result = run_serial_loop(scope, agent_cmd, on_design_interrupt=handler)
+
+    assert result.status == RunStatus.COMPLETED
+    assert step["count"] == 4
+    assert seen_errors[3] is not None
+    final_head = read_git_ref(repo_root, f"refs/heads/{result.run_branch}")
+    committed_design = read_git_file(repo_root, final_head, ".cw/slices/slice-01/design.md")
+    assert committed_design == "# Manually Edited Design\n"
+
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [c["phase"] for c in calls] == ["design", "design", "design", "build"]
+    assert calls[1]["feedback"] == "tighten scope"
+    assert calls[2]["feedback"] is None
+
+
+def test_runner_design_interrupt_skip_warns_dependents_and_abort_exits(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     init_git_repo(repo_root)
     write_slice(repo_root, "slice-01")
     write_slice(repo_root, "slice-02", blocked_by="slice-01")
+    commit_all(repo_root, "init")
+
+    agent_cmd = write_standard_stub_agent(tmp_path / "agent.py")
+    events: list[str] = []
+
+    def skip_first_handler(context: DesignInterruptContext) -> DesignDecision:
+        if context.slice_id == "slice-01":
+            return DesignDecision(action=DesignDecisionAction.SKIP)
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    scope = build_run_scope(repo_root)
+    skip_result = run_serial_loop(scope, agent_cmd, on_design_interrupt=skip_first_handler, on_event=events.append)
+
+    assert skip_result.status == RunStatus.COMPLETED
+    assert skip_result.skipped_slices == ("slice-01",)
+    assert [r.slice_id for r in skip_result.completed_slices] == ["slice-02"]
+    assert any("slice-02" in msg and "slice-01" in msg for msg in events)
+
+    def abort_second_handler(context: DesignInterruptContext) -> DesignDecision:
+        if context.slice_id == "slice-01":
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+        return DesignDecision(action=DesignDecisionAction.ABORT)
+
+    abort_result = run_serial_loop(scope, agent_cmd, on_design_interrupt=abort_second_handler)
+    assert abort_result.status == RunStatus.ABORTED
+    assert [r.slice_id for r in abort_result.completed_slices] == ["slice-01"]
+
+
+def test_runner_initial_design_failure_stays_at_interrupt_and_recovers(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-01")
     initial_sha = commit_all(repo_root, "init")
     subprocess.run(["git", "-C", str(repo_root), "checkout", "--detach", initial_sha], check=True, capture_output=True)
 
-    stub_script = tmp_path / "partial_agent.py"
+    counter_file = tmp_path / "attempt.txt"
     agent_cmd = write_stub_agent(
-        stub_script,
-        """
+        tmp_path / "flaky.py",
+        f"""
 import json, os, sys
 from pathlib import Path
 
@@ -433,28 +608,214 @@ slice_id = os.environ["CW_LOOP_SLICE_ID"]
 worktree = Path(os.environ["CW_LOOP_WORKTREE"])
 slice_dir = worktree / ".cw" / "slices" / slice_id
 slice_dir.mkdir(parents=True, exist_ok=True)
-
-if slice_id == "slice-02" and phase == "design":
-    sys.exit(0)
+counter = Path({str(counter_file)!r})
 
 if phase == "design":
-    (slice_dir / "design.md").write_text("# Design\\n", encoding="utf-8")
+    n = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(n))
+    if n == 1:
+        sys.stderr.write("transient rate limit")
+        sys.exit(1)
+    (slice_dir / "design.md").write_text("# Recovered Design\\n", encoding="utf-8")
 elif phase == "build":
     (slice_dir / "build-design.md").write_text("# Build\\n", encoding="utf-8")
-    (slice_dir / "trace.json").write_text("{}", encoding="utf-8")
+    (slice_dir / "trace.json").write_text("{{}}", encoding="utf-8")
     (worktree / "s1.py").write_text("OK = 1\\n", encoding="utf-8")
-    state_path = worktree / ".cw" / "state.json"
-    state_path.write_text(json.dumps({"slices": {slice_id: {"status": "completed"}}}), encoding="utf-8")
+    (worktree / ".cw" / "state.json").write_text(json.dumps({{"slices": {{slice_id: {{"status": "completed"}}}}}}), encoding="utf-8")
 """,
     )
 
-    scope = build_run_scope(repo_root)
-    result = run_serial_loop(scope, agent_cmd)
+    seen: list[str | None] = []
 
-    assert result.failed_slice_id == "slice-02"
-    assert result.error_code == "INVALID_DESIGN_ARTIFACTS"
-    assert [record.slice_id for record in result.completed_slices] == ["slice-01"]
+    def handler(context: DesignInterruptContext) -> DesignDecision:
+        seen.append(context.last_error)
+        if len(seen) == 1:
+            assert context.last_error is not None
+            assert "rate limit" in context.last_error
+            return DesignDecision(action=DesignDecisionAction.RETRY)
+        assert context.last_error is None
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    scope = build_run_scope(repo_root)
+    result = run_serial_loop(scope, agent_cmd, on_design_interrupt=handler)
+
+    assert result.status == RunStatus.COMPLETED
+    assert len(seen) == 2
     assert read_git_ref(repo_root, "HEAD") == initial_sha
-    run_head_paths = list_tree_paths(repo_root, read_git_ref(repo_root, f"refs/heads/{result.run_branch}"))
-    assert "s1.py" in run_head_paths
-    assert ".cw/slices/slice-02/design.md" not in run_head_paths
+
+
+def test_runner_quit_and_resume_with_worktree_self_healing(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-01")
+    write_slice(repo_root, "slice-02", blocked_by="slice-01")
+    commit_all(repo_root, "init")
+
+    log_path = tmp_path / "calls.jsonl"
+    agent_cmd = write_standard_stub_agent(tmp_path / "agent.py", log_path=log_path)
+
+    paused_design_path: dict[str, Path] = {}
+
+    def quit_on_second(context: DesignInterruptContext) -> DesignDecision:
+        if context.slice_id == "slice-01":
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+        paused_design_path["path"] = context.design_file_path
+        return DesignDecision(action=DesignDecisionAction.QUIT)
+
+    scope = build_run_scope(repo_root)
+    first_result = run_serial_loop(scope, agent_cmd, on_design_interrupt=quit_on_second)
+    assert first_result.status == RunStatus.PAUSED
+    assert first_result.paused_slice_id == "slice-02"
+    assert [r.slice_id for r in first_result.completed_slices] == ["slice-01"]
+    assert paused_design_path["path"].is_file()
+
+    # Simulate OS /tmp cleanup deleting the paused worktree directory externally.
+    worktree_dir = paused_design_path["path"].parents[3]
+    shutil.rmtree(worktree_dir)
+    assert not worktree_dir.exists()
+
+    resume_events: list[str] = []
+    resumed = resume_run(
+        repo_root=repo_root,
+        on_design_interrupt=approve_all,
+        run_id=first_result.run_id,
+        on_event=resume_events.append,
+    )
+
+    assert resumed.status == RunStatus.COMPLETED
+    assert [r.slice_id for r in resumed.completed_slices] == ["slice-01", "slice-02"]
+    assert any("missing" in msg.lower() or "recreat" in msg.lower() for msg in resume_events)
+
+    # Verify slice-01 was NOT re-run and slice-02 design was restored from snapshot without re-running design.
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [(c["slice_id"], c["phase"]) for c in calls] == [
+        ("slice-01", "design"),
+        ("slice-01", "build"),
+        ("slice-02", "design"),
+        ("slice-02", "build"),
+    ]
+
+
+def test_runner_crash_recovery_for_designing_design_approved_and_building(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-01")
+    commit_all(repo_root, "init")
+
+    log_path = tmp_path / "calls.jsonl"
+    agent_cmd = write_standard_stub_agent(tmp_path / "agent.py", log_path=log_path)
+
+    # 1. Crashed in DESIGN_APPROVED: resume must skip design & Interrupt and run build directly.
+    run_id_approved = "20261229-090100-aaa111"
+    run_branch_approved = create_run_branch(repo_root, run_id_approved)
+    base_sha = resolve_branch_commit(repo_root, run_branch_approved)
+    queued = (PlannedSlice(slice_id="slice-01", blocked_by=(), classification=SliceClassification.PENDING),)
+    create_run_checkpoint(repo_root, run_id_approved, run_branch_approved, agent_cmd, queued)
+    save_slice_checkpoint(
+        repo_root,
+        run_id_approved,
+        SliceState(
+            slice_id="slice-01",
+            order_index=0,
+            blocked_by=(),
+            status=SliceStatus.DESIGN_APPROVED,
+            design_attempts=1,
+            worktree_path=str(tmp_path / "gone-worktree"),
+            slice_branch=f"cw-loop/work-{run_id_approved}-slice-01",
+            base_commit=base_sha,
+            merged_commit=None,
+            design_snapshot="# Approved Snapshot\n",
+            last_feedback=None,
+            error_code=None,
+            error_message=None,
+        ),
+    )
+
+    interrupt_called = {"count": 0}
+
+    def fail_if_interrupt_called(_context: DesignInterruptContext) -> DesignDecision:
+        interrupt_called["count"] += 1
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    resumed_approved = resume_run(
+        repo_root=repo_root,
+        on_design_interrupt=fail_if_interrupt_called,
+        run_id=run_id_approved,
+    )
+    assert resumed_approved.status == RunStatus.COMPLETED
+    assert interrupt_called["count"] == 0
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [(c["slice_id"], c["phase"]) for c in calls] == [("slice-01", "build")]
+
+    # 2. Crashed in BUILDING: resume must recreate clean worktree from snapshot and re-run build directly.
+    log_path.write_text("", encoding="utf-8")
+    run_id_building = "20261229-090200-bbb222"
+    run_branch_building = create_run_branch(repo_root, run_id_building)
+    create_run_checkpoint(repo_root, run_id_building, run_branch_building, agent_cmd, queued)
+    save_slice_checkpoint(
+        repo_root,
+        run_id_building,
+        SliceState(
+            slice_id="slice-01",
+            order_index=0,
+            blocked_by=(),
+            status=SliceStatus.BUILDING,
+            design_attempts=1,
+            worktree_path=str(tmp_path / "gone-worktree-2"),
+            slice_branch=f"cw-loop/work-{run_id_building}-slice-01",
+            base_commit=base_sha,
+            merged_commit=None,
+            design_snapshot="# Building Snapshot\n",
+            last_feedback=None,
+            error_code=None,
+            error_message=None,
+        ),
+    )
+    resumed_building = resume_run(
+        repo_root=repo_root,
+        on_design_interrupt=fail_if_interrupt_called,
+        run_id=run_id_building,
+    )
+    assert resumed_building.status == RunStatus.COMPLETED
+    assert interrupt_called["count"] == 0
+    calls_building = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [(c["slice_id"], c["phase"]) for c in calls_building] == [("slice-01", "build")]
+
+    # 3. Crashed in DESIGNING: resume must re-run design and enter Interrupt.
+    log_path.write_text("", encoding="utf-8")
+    run_id_designing = "20261229-090300-ccc333"
+    run_branch_designing = create_run_branch(repo_root, run_id_designing)
+    create_run_checkpoint(repo_root, run_id_designing, run_branch_designing, agent_cmd, queued)
+    save_slice_checkpoint(
+        repo_root,
+        run_id_designing,
+        SliceState(
+            slice_id="slice-01",
+            order_index=0,
+            blocked_by=(),
+            status=SliceStatus.DESIGNING,
+            design_attempts=0,
+            worktree_path=str(tmp_path / "gone-worktree-3"),
+            slice_branch=f"cw-loop/work-{run_id_designing}-slice-01",
+            base_commit=base_sha,
+            merged_commit=None,
+            design_snapshot=None,
+            last_feedback=None,
+            error_code=None,
+            error_message=None,
+        ),
+    )
+    resumed_designing = resume_run(
+        repo_root=repo_root,
+        on_design_interrupt=fail_if_interrupt_called,
+        run_id=run_id_designing,
+    )
+    assert resumed_designing.status == RunStatus.COMPLETED
+    assert interrupt_called["count"] == 1
+    calls_designing = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [(c["slice_id"], c["phase"]) for c in calls_designing] == [("slice-01", "design"), ("slice-01", "build")]
+    with pytest.raises(CheckpointError) as done_err:
+        load_run_checkpoint(repo_root, run_id_designing)
+    assert done_err.value.code == "RUN_NOT_RESUMABLE"

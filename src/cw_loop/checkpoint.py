@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+
+from cw_loop.git_ops import resolve_git_common_dir
+from cw_loop.scope import PlannedSlice
+
+CHECKPOINT_DIR_NAME = "cw-loop"
+CHECKPOINT_DB_FILE_NAME = "runs.sqlite3"
+SCHEMA_VERSION = "1"
+
+
+class RunStatus(str, Enum):
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+    FAILED = "failed"
+
+
+class SliceStatus(str, Enum):
+    PENDING = "pending"
+    DESIGNING = "designing"
+    AWAITING_DESIGN_APPROVAL = "awaiting_design_approval"
+    DESIGN_APPROVED = "design_approved"
+    BUILDING = "building"
+    COMPLETED = "completed"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+RESUMABLE_RUN_STATUSES = frozenset({RunStatus.PAUSED, RunStatus.RUNNING})
+
+
+@dataclass(frozen=True)
+class SliceState:
+    slice_id: str
+    order_index: int
+    blocked_by: tuple[str, ...]
+    status: SliceStatus
+    design_attempts: int
+    worktree_path: str | None
+    slice_branch: str | None
+    base_commit: str | None
+    merged_commit: str | None
+    design_snapshot: str | None
+    last_feedback: str | None
+    error_code: str | None
+    error_message: str | None
+
+
+@dataclass(frozen=True)
+class RunState:
+    run_id: str
+    repo_root: Path
+    run_branch: str
+    agent_cmd: str
+    status: RunStatus
+    slices: tuple[SliceState, ...]
+
+
+class CheckpointError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@contextmanager
+def acquire_run_lock(repo_root: Path, run_id: str) -> Iterator[None]:
+    lock_file_path = resolve_run_lock_path(repo_root, run_id)
+    lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_handle = lock_file_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            # GOTCHA: POSIX flock is per open file description, protecting both cross-process and in-process re-entry.
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise CheckpointError(
+                "RUN_LOCKED",
+                f"Run '{run_id}' is currently active in another process.",
+            ) from error
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_handle.close()
+
+
+def create_run_checkpoint(
+    repo_root: Path,
+    run_id: str,
+    run_branch: str,
+    agent_cmd: str,
+    queued_slices: tuple[PlannedSlice, ...],
+) -> RunState:
+    now_iso = current_utc_timestamp()
+    connection = open_checkpoint_connection(repo_root)
+    try:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO runs (
+                    run_id, repo_root, run_branch, agent_cmd, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    str(repo_root.resolve()),
+                    run_branch,
+                    agent_cmd,
+                    RunStatus.RUNNING.value,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            initial_slice_states: list[SliceState] = []
+            for order_index, planned_slice in enumerate(queued_slices):
+                blocked_by_json = json.dumps(list(planned_slice.blocked_by))
+                connection.execute(
+                    """
+                    INSERT INTO slice_states (
+                        run_id, slice_id, order_index, blocked_by_json, status,
+                        design_attempts, worktree_path, slice_branch, base_commit,
+                        merged_commit, design_snapshot, last_feedback, error_code, error_message
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        planned_slice.slice_id,
+                        order_index,
+                        blocked_by_json,
+                        SliceStatus.PENDING.value,
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                initial_slice_states.append(
+                    SliceState(
+                        slice_id=planned_slice.slice_id,
+                        order_index=order_index,
+                        blocked_by=planned_slice.blocked_by,
+                        status=SliceStatus.PENDING,
+                        design_attempts=0,
+                        worktree_path=None,
+                        slice_branch=None,
+                        base_commit=None,
+                        merged_commit=None,
+                        design_snapshot=None,
+                        last_feedback=None,
+                        error_code=None,
+                        error_message=None,
+                    )
+                )
+    finally:
+        connection.close()
+
+    return RunState(
+        run_id=run_id,
+        repo_root=repo_root.resolve(),
+        run_branch=run_branch,
+        agent_cmd=agent_cmd,
+        status=RunStatus.RUNNING,
+        slices=tuple(initial_slice_states),
+    )
+
+
+def load_run_checkpoint(repo_root: Path, run_id: str | None = None) -> RunState:
+    db_path = resolve_checkpoint_db_path(repo_root)
+    if not db_path.is_file():
+        if run_id is not None:
+            raise CheckpointError("RUN_NOT_FOUND", f"Run '{run_id}' was not found for this repository.")
+        raise CheckpointError("NO_RESUMABLE_RUN", "No paused or interrupted run found for this repository.")
+
+    connection = open_checkpoint_connection(repo_root)
+    try:
+        if run_id is not None:
+            run_row = fetch_run_row_by_id(connection, run_id)
+            if run_row is None:
+                raise CheckpointError("RUN_NOT_FOUND", f"Run '{run_id}' was not found for this repository.")
+            run_status = RunStatus(str(run_row["status"]))
+            if run_status not in RESUMABLE_RUN_STATUSES:
+                raise CheckpointError(
+                    "RUN_NOT_RESUMABLE",
+                    f"Run '{run_id}' has status '{run_status.value}' and cannot be resumed.",
+                )
+            slice_states = fetch_slice_states(connection, run_id)
+            return build_run_state(run_row, slice_states)
+
+        candidate_rows = fetch_resumable_run_rows(connection)
+        if len(candidate_rows) == 0:
+            raise CheckpointError("NO_RESUMABLE_RUN", "No paused or interrupted run found for this repository.")
+
+        saw_locked_run = False
+        for candidate_row in candidate_rows:
+            candidate_run_id = str(candidate_row["run_id"])
+            if is_run_currently_locked(repo_root, candidate_run_id):
+                saw_locked_run = True
+                continue
+            slice_states = fetch_slice_states(connection, candidate_run_id)
+            return build_run_state(candidate_row, slice_states)
+
+        if saw_locked_run:
+            raise CheckpointError(
+                "RUN_LOCKED",
+                "All paused or interrupted runs for this repository are currently active in another process.",
+            )
+        raise CheckpointError("NO_RESUMABLE_RUN", "No paused or interrupted run found for this repository.")
+    finally:
+        connection.close()
+
+
+def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState) -> None:
+    now_iso = current_utc_timestamp()
+    connection = open_checkpoint_connection(repo_root)
+    try:
+        with connection:
+            connection.execute(
+                """
+                UPDATE slice_states
+                SET status = ?,
+                    design_attempts = ?,
+                    worktree_path = ?,
+                    slice_branch = ?,
+                    base_commit = ?,
+                    merged_commit = ?,
+                    design_snapshot = ?,
+                    last_feedback = ?,
+                    error_code = ?,
+                    error_message = ?
+                WHERE run_id = ? AND slice_id = ?
+                """,
+                (
+                    slice_state.status.value,
+                    slice_state.design_attempts,
+                    slice_state.worktree_path,
+                    slice_state.slice_branch,
+                    slice_state.base_commit,
+                    slice_state.merged_commit,
+                    slice_state.design_snapshot,
+                    slice_state.last_feedback,
+                    slice_state.error_code,
+                    slice_state.error_message,
+                    run_id,
+                    slice_state.slice_id,
+                ),
+            )
+            connection.execute(
+                "UPDATE runs SET updated_at = ? WHERE run_id = ?",
+                (now_iso, run_id),
+            )
+    finally:
+        connection.close()
+
+
+def save_run_status(
+    repo_root: Path,
+    run_id: str,
+    status: RunStatus,
+    agent_cmd: str | None = None,
+) -> None:
+    now_iso = current_utc_timestamp()
+    connection = open_checkpoint_connection(repo_root)
+    try:
+        with connection:
+            if agent_cmd is not None:
+                connection.execute(
+                    "UPDATE runs SET status = ?, agent_cmd = ?, updated_at = ? WHERE run_id = ?",
+                    (status.value, agent_cmd, now_iso, run_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?",
+                    (status.value, now_iso, run_id),
+                )
+    finally:
+        connection.close()
+
+
+def open_checkpoint_connection(repo_root: Path) -> sqlite3.Connection:
+    db_path = resolve_checkpoint_db_path(repo_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL;")
+    connection.execute("PRAGMA foreign_keys=ON;")
+    initialize_checkpoint_schema(connection)
+    return connection
+
+
+def initialize_checkpoint_schema(connection: sqlite3.Connection) -> None:
+    with connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS runs (
+                run_id TEXT PRIMARY KEY,
+                repo_root TEXT NOT NULL,
+                run_branch TEXT NOT NULL,
+                agent_cmd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS slice_states (
+                run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                slice_id TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                blocked_by_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                design_attempts INTEGER NOT NULL DEFAULT 0,
+                worktree_path TEXT,
+                slice_branch TEXT,
+                base_commit TEXT,
+                merged_commit TEXT,
+                design_snapshot TEXT,
+                last_feedback TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                PRIMARY KEY (run_id, slice_id)
+            )
+            """
+        )
+
+
+def resolve_checkpoint_db_path(repo_root: Path) -> Path:
+    common_dir = resolve_git_common_dir(repo_root)
+    return common_dir / CHECKPOINT_DIR_NAME / CHECKPOINT_DB_FILE_NAME
+
+
+def resolve_run_lock_path(repo_root: Path, run_id: str) -> Path:
+    common_dir = resolve_git_common_dir(repo_root)
+    return common_dir / CHECKPOINT_DIR_NAME / f"{run_id}.lock"
+
+
+def is_run_currently_locked(repo_root: Path, run_id: str) -> bool:
+    lock_file_path = resolve_run_lock_path(repo_root, run_id)
+    if not lock_file_path.exists():
+        return False
+    lock_handle = lock_file_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        return False
+    finally:
+        lock_handle.close()
+
+
+def fetch_run_row_by_id(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
+    cursor = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,))
+    return cursor.fetchone()
+
+
+def fetch_resumable_run_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    cursor = connection.execute(
+        """
+        SELECT * FROM runs
+        WHERE status IN (?, ?)
+        ORDER BY updated_at DESC, rowid DESC
+        """,
+        (RunStatus.PAUSED.value, RunStatus.RUNNING.value),
+    )
+    return list(cursor.fetchall())
+
+
+def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[SliceState, ...]:
+    cursor = connection.execute(
+        """
+        SELECT * FROM slice_states
+        WHERE run_id = ?
+        ORDER BY order_index ASC
+        """,
+        (run_id,),
+    )
+    rows = cursor.fetchall()
+    states: list[SliceState] = []
+    for row in rows:
+        raw_blocked_by = json.loads(str(row["blocked_by_json"]))
+        blocked_by = tuple(str(item) for item in raw_blocked_by)
+        slice_state = SliceState(
+            slice_id=str(row["slice_id"]),
+            order_index=int(row["order_index"]),
+            blocked_by=blocked_by,
+            status=SliceStatus(str(row["status"])),
+            design_attempts=int(row["design_attempts"]),
+            worktree_path=row["worktree_path"],
+            slice_branch=row["slice_branch"],
+            base_commit=row["base_commit"],
+            merged_commit=row["merged_commit"],
+            design_snapshot=row["design_snapshot"],
+            last_feedback=row["last_feedback"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+        )
+        states.append(slice_state)
+    return tuple(states)
+
+
+def build_run_state(run_row: sqlite3.Row, slice_states: tuple[SliceState, ...]) -> RunState:
+    return RunState(
+        run_id=str(run_row["run_id"]),
+        repo_root=Path(str(run_row["repo_root"])),
+        run_branch=str(run_row["run_branch"]),
+        agent_cmd=str(run_row["agent_cmd"]),
+        status=RunStatus(str(run_row["status"])),
+        slices=slice_states,
+    )
+
+
+def current_utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()

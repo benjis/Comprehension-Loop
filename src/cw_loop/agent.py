@@ -12,8 +12,11 @@ from pathlib import Path
 from cw_loop.scope import COMPLETED_STATUSES
 
 AGENT_CMD_ENV_VAR = "CW_LOOP_AGENT_CMD"
+FEEDBACK_ENV_VAR = "CW_LOOP_FEEDBACK"
 ALLOWED_PLACEHOLDERS = frozenset({"phase", "slice_id", "worktree"})
 PLACEHOLDER_PATTERN = re.compile(r"\{([^{}]+)\}")
+DETAILS_BLOCK_PATTERN = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
+DEFAULT_DESIGN_SUMMARY_MAX_LINES = 20
 
 
 class AgentPhase(str, Enum):
@@ -28,6 +31,7 @@ class AgentInvocation:
     worktree_path: Path
     run_branch: str
     repo_root: Path
+    feedback: str | None = None
 
 
 class AgentContractError(Exception):
@@ -115,6 +119,34 @@ def verify_design_artifacts(worktree_path: Path, slice_id: str) -> None:
     )
 
 
+def extract_design_summary(
+    worktree_path: Path,
+    slice_id: str,
+    max_lines: int = DEFAULT_DESIGN_SUMMARY_MAX_LINES,
+) -> str:
+    design_path = worktree_path / ".cw" / "slices" / slice_id / "design.md"
+    if not design_path.is_file():
+        return ""
+    try:
+        raw_content = design_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+    visible_content = DETAILS_BLOCK_PATTERN.sub("", raw_content)
+    visible_lines: list[str] = []
+    for raw_line in visible_content.splitlines():
+        stripped_line = raw_line.strip()
+        if stripped_line != "":
+            visible_lines.append(raw_line.rstrip())
+
+    if len(visible_lines) <= max_lines:
+        return "\n".join(visible_lines)
+
+    truncated_lines = visible_lines[:max_lines]
+    truncated_lines.append("... (truncated)")
+    return "\n".join(truncated_lines)
+
+
 def verify_build_artifacts(worktree_path: Path, slice_id: str) -> None:
     design_relative_path = f".cw/slices/{slice_id}/design.md"
     build_design_relative_path = f".cw/slices/{slice_id}/build-design.md"
@@ -193,6 +225,10 @@ def build_subprocess_environment(invocation: AgentInvocation) -> dict[str, str]:
     environment["CW_LOOP_WORKTREE"] = str(invocation.worktree_path)
     environment["CW_LOOP_RUN_BRANCH"] = invocation.run_branch
     environment["CW_LOOP_REPO_ROOT"] = str(invocation.repo_root)
+    if invocation.feedback is not None and invocation.feedback.strip() != "":
+        environment[FEEDBACK_ENV_VAR] = invocation.feedback.strip()
+    else:
+        environment.pop(FEEDBACK_ENV_VAR, None)
     return environment
 
 
@@ -217,6 +253,14 @@ def build_stdin_prompt(invocation: AgentInvocation) -> str:
         "Instructions:",
         f"  - {instruction}",
     ]
+    if invocation.phase == AgentPhase.DESIGN and invocation.feedback is not None:
+        cleaned_feedback = invocation.feedback.strip()
+        if cleaned_feedback != "":
+            lines.append("Revision Feedback:")
+            lines.append(f"  {cleaned_feedback}")
+            lines.append(
+                f"Revise .cw/slices/{invocation.slice_id}/design.md to address the feedback above."
+            )
     return "\n".join(lines) + "\n"
 
 

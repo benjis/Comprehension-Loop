@@ -6,8 +6,16 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cw_loop.agent import AgentContractError, resolve_agent_command
+from cw_loop.checkpoint import CheckpointError, RunStatus
 from cw_loop.git_ops import GitOperationError
-from cw_loop.runner import run_serial_loop
+from cw_loop.runner import (
+    DesignDecision,
+    DesignDecisionAction,
+    DesignInterruptContext,
+    RunResult,
+    resume_run,
+    run_serial_loop,
+)
 from cw_loop.scope import (
     RunScope,
     ScopeValidationError,
@@ -42,6 +50,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ERROR
 
     repo_path = Path(parsed_args.repo)
+
+    if parsed_args.command == "resume":
+        return execute_resume_command(
+            repo_path=repo_path,
+            run_id=parsed_args.run_id,
+            cli_agent_cmd=parsed_args.agent_cmd,
+        )
+
     try:
         scope = build_run_scope(repo_path, skip_ids=parsed_args.skip)
     except ScopeValidationError as error:
@@ -77,26 +93,128 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK
 
     try:
-        result = run_serial_loop(confirmed_scope, agent_cmd, on_event=print)
-    except GitOperationError as error:
+        result = run_serial_loop(
+            confirmed_scope,
+            agent_cmd,
+            on_design_interrupt=prompt_design_decision,
+            on_event=print,
+        )
+    except (GitOperationError, CheckpointError) as error:
         print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
         return EXIT_ERROR
 
-    total_queued = len(confirmed_queued_ids)
+    return render_run_outcome(result, repo_path, len(confirmed_queued_ids))
+
+
+def execute_resume_command(
+    repo_path: Path,
+    run_id: str | None,
+    cli_agent_cmd: str | None,
+) -> int:
+    try:
+        result = resume_run(
+            repo_root=repo_path,
+            on_design_interrupt=prompt_design_decision,
+            run_id=run_id,
+            cli_agent_cmd=cli_agent_cmd,
+            on_event=print,
+        )
+    except (ScopeValidationError, CheckpointError, GitOperationError, AgentContractError) as error:
+        print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
+        return EXIT_ERROR
+
+    total_count = len(result.completed_slices) + len(result.skipped_slices)
+    if result.paused_slice_id is not None or result.failed_slice_id is not None:
+        total_count = max(total_count, 1)
+    return render_run_outcome(result, repo_path, total_count)
+
+
+def render_run_outcome(result: RunResult, repo_path: Path, total_slices: int) -> int:
     merged_count = len(result.completed_slices)
-    if result.error_code is not None:
+
+    if result.status == RunStatus.PAUSED:
+        print(
+            f"Run paused ({result.run_id}). Resume later with:\n"
+            f"  cw-loop resume --repo {repo_path} {result.run_id}"
+        )
+        return EXIT_OK
+
+    if result.status == RunStatus.ABORTED:
+        print(
+            f"Run aborted on {result.run_branch} "
+            f"({merged_count}/{total_slices} slice(s) merged; temporary worktree cleaned up)."
+        )
+        return EXIT_CANCELLED
+
+    if result.status == RunStatus.FAILED:
         print(f"Error [{result.error_code}]: {result.error_message}", file=sys.stderr)
         print(
             f"Run aborted on {result.run_branch} "
-            f"({merged_count}/{total_queued} slice(s) merged; temporary worktree cleaned up)."
+            f"({merged_count}/{total_slices} slice(s) merged; temporary worktree cleaned up)."
         )
         return EXIT_ERROR
 
     print(
-        f"Run completed: {merged_count}/{total_queued} slice(s) merged into "
+        f"Run completed: {merged_count}/{total_slices} slice(s) merged into "
         f"{result.run_branch} (main branch untouched)."
     )
     return EXIT_OK
+
+
+def prompt_design_decision(context: DesignInterruptContext) -> DesignDecision:
+    print("")
+    print(f"--- Design Interrupt: {context.slice_id} ---")
+    print(f"Design file: {context.design_file_path}")
+    if context.last_error is not None:
+        print(f"Last error: {context.last_error}")
+    if context.design_summary != "":
+        print("Summary:")
+        for line in context.design_summary.splitlines():
+            print(f"  {line}")
+    print("Edit design.md directly on disk, then enter 'a' to re-validate and approve.")
+
+    prompt_text = (
+        "Decision [a] approve / [r <feedback>] revise / [t] retry / "
+        "[s] skip / [x] abort / [q] quit & save: "
+    )
+
+    while True:
+        try:
+            raw_input = input(prompt_text)
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return DesignDecision(action=DesignDecisionAction.QUIT)
+
+        cleaned = raw_input.strip()
+        if cleaned == "":
+            print("Invalid input. Enter a, r <feedback>, t, s, x, or q.")
+            continue
+
+        parts = cleaned.split(maxsplit=1)
+        command_token = parts[0].lower()
+
+        if command_token == "a" or command_token == "approve":
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+        if command_token == "r" or command_token == "revise":
+            if len(parts) < 2 or parts[1].strip() == "":
+                print("Revision feedback is required. Usage: r <feedback>")
+                continue
+            return DesignDecision(action=DesignDecisionAction.REVISE, feedback=parts[1].strip())
+
+        if command_token == "t" or command_token == "retry":
+            return DesignDecision(action=DesignDecisionAction.RETRY)
+
+        if command_token == "s" or command_token == "skip":
+            return DesignDecision(action=DesignDecisionAction.SKIP)
+
+        if command_token == "x" or command_token == "abort":
+            return DesignDecision(action=DesignDecisionAction.ABORT)
+
+        if command_token == "q" or command_token == "quit":
+            return DesignDecision(action=DesignDecisionAction.QUIT)
+
+        print("Invalid input. Enter a, r <feedback>, t, s, x, or q.")
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -125,7 +243,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Validate, preview, and confirm execution scope.",
+        help="Validate, preview, confirm scope, and run slices with design approval interrupts.",
     )
     run_parser.add_argument(
         "--repo",
@@ -143,13 +261,35 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "-y",
         "--yes",
         action="store_true",
-        help="Skip interactive prompt and confirm the current queued scope.",
+        help="Skip pre-flight scope confirmation prompt (design interrupts remain mandatory).",
     )
     run_parser.add_argument(
         "--agent-cmd",
         default=None,
         metavar="COMMAND",
         help="Headless Coding Agent command template (falls back to CW_LOOP_AGENT_CMD).",
+    )
+
+    resume_parser = subparsers.add_parser(
+        "resume",
+        help="Resume a paused or interrupted Run from its persisted checkpoint.",
+    )
+    resume_parser.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="Optional Run ID to resume (defaults to the most recent resumable Run).",
+    )
+    resume_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the target Git repository root (default: .).",
+    )
+    resume_parser.add_argument(
+        "--agent-cmd",
+        default=None,
+        metavar="COMMAND",
+        help="Override headless Coding Agent command template for this resume session.",
     )
     return parser
 

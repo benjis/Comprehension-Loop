@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from cw_loop.checkpoint import acquire_run_lock
 from cw_loop.cli import format_scope_preview
 from cw_loop.scope import build_run_scope
 
@@ -130,11 +131,17 @@ def test_plan_command_returns_exit_1_for_dirty_repo_and_cycle(tmp_path: Path) ->
     assert_english_only(cycle_result.stderr)
 
 
-def write_cli_stub_agent(script_path: Path, fail_design: bool = False) -> str:
+def write_cli_stub_agent(script_path: Path, fail_design: bool = False, log_path: Path | None = None) -> str:
     if fail_design:
         script_body = "import sys; sys.exit(0)\n"
     else:
-        script_body = """
+        log_block = ""
+        if log_path is not None:
+            log_block = (
+                f"with open({str(log_path)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{phase}:{slice_id}\\n')\n"
+            )
+        script_body = f"""
 import json, os
 from pathlib import Path
 
@@ -143,18 +150,21 @@ slice_id = os.environ["CW_LOOP_SLICE_ID"]
 worktree = Path(os.environ["CW_LOOP_WORKTREE"])
 slice_dir = worktree / ".cw" / "slices" / slice_id
 slice_dir.mkdir(parents=True, exist_ok=True)
+{log_block}
 if phase == "design":
-    (slice_dir / "design.md").write_text(f"# Design {slice_id}\\n", encoding="utf-8")
+    feedback = os.environ.get("CW_LOOP_FEEDBACK", "")
+    extra = f"\\nRevised: {{feedback}}\\n" if feedback != "" else ""
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n{{extra}}", encoding="utf-8")
 elif phase == "build":
-    (slice_dir / "build-design.md").write_text(f"# Build {slice_id}\\n", encoding="utf-8")
-    (slice_dir / "trace.json").write_text(json.dumps({"schemaVersion": 1, "slice": slice_id}), encoding="utf-8")
-    (worktree / f"{slice_id}.txt").write_text("ok\\n", encoding="utf-8")
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    (worktree / f"{{slice_id}}.txt").write_text("ok\\n", encoding="utf-8")
     state_path = worktree / ".cw" / "state.json"
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
     else:
-        state = {"schema_version": 1, "slices": {}}
-    state.setdefault("slices", {})[slice_id] = {"status": "completed"}
+        state = {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
     state_path.write_text(json.dumps(state), encoding="utf-8")
 """
     script_path.write_text(script_body, encoding="utf-8")
@@ -172,7 +182,7 @@ def test_run_command_interactive_skip_and_confirm(tmp_path: Path) -> None:
 
     result = run_cli(
         ["run", "--repo", str(repo_root), "--agent-cmd", agent_cmd],
-        stdin_text="s nonexistent\ns loop-02\ny\n",
+        stdin_text="s nonexistent\ns loop-02\ny\na\n",
     )
 
     assert result.returncode == 0
@@ -180,6 +190,7 @@ def test_run_command_interactive_skip_and_confirm(tmp_path: Path) -> None:
     assert_english_only(result.stderr)
     assert "Added loop-02 to the skip list." in result.stdout
     assert "Scope confirmed: 1 slice(s) queued for execution." in result.stdout
+    assert "--- Design Interrupt: loop-01 ---" in result.stdout
     assert "Run completed: 1/1 slice(s) merged into cw-loop/run-" in result.stdout
 
 
@@ -221,37 +232,139 @@ def test_run_command_yes_and_empty_queue_return_exit_0(tmp_path: Path) -> None:
     commit_all(repo_root, "add loop-02")
     agent_cmd = write_cli_stub_agent(tmp_path / "stub.py")
 
+    # --yes skips scope confirmation, NOT the design Interrupt.
     yes_result = run_cli(
         ["run", "--repo", str(repo_root), "--yes"],
+        stdin_text="a\n",
         extra_env={"CW_LOOP_AGENT_CMD": agent_cmd},
     )
     assert yes_result.returncode == 0
     assert "Scope confirmed: 1 slice(s) queued for execution." in yes_result.stdout
+    assert "--- Design Interrupt: loop-02 ---" in yes_result.stdout
     assert "Run completed: 1/1 slice(s) merged into cw-loop/run-" in yes_result.stdout
     assert_english_only(yes_result.stdout)
 
 
-def test_run_command_missing_agent_and_artifact_failure(tmp_path: Path) -> None:
+def test_cli_run_quit_edit_and_resume_in_new_process(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "loop-01")
+    write_slice(repo_root, "loop-02", blocked_by="loop-01")
+    commit_all(repo_root)
+
+    log_path = tmp_path / "calls.log"
+    agent_cmd = write_cli_stub_agent(tmp_path / "stub.py", log_path=log_path)
+
+    # Process 1: approve loop-01, then quit at loop-02 design Interrupt.
+    first_result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin_text="a\nq\n",
+    )
+    assert first_result.returncode == 0
+    assert "Run paused (" in first_result.stdout
+    assert "cw-loop resume --repo" in first_result.stdout
+    assert_english_only(first_result.stdout)
+
+    design_file_matches = re.findall(r"Design file:\s*(.+)", first_result.stdout)
+    assert len(design_file_matches) == 2
+    paused_design_file = Path(design_file_matches[1].strip())
+    assert paused_design_file.is_file()
+    paused_design_file.write_text("# Human Edited Loop 02 Design\n", encoding="utf-8")
+
+    # Dirty the main repo to confirm resume does not require a clean main worktree.
+    (repo_root / "untracked_main_note.txt").write_text("wip\n", encoding="utf-8")
+
+    # Process 2: resume without run_id and without --agent-cmd.
+    second_result = run_cli(
+        ["resume", "--repo", str(repo_root)],
+        stdin_text="a\n",
+    )
+    assert second_result.returncode == 0
+    assert "Resuming Run " in second_result.stdout
+    assert "Human Edited Loop 02 Design" in second_result.stdout
+    assert "Run completed: 2/2 slice(s) merged into cw-loop/run-" in second_result.stdout
+    assert_english_only(second_result.stdout)
+
+    # Confirm loop-01 was not re-run and loop-02 design was not re-run.
+    call_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert call_lines == ["design:loop-01", "build:loop-01", "design:loop-02", "build:loop-02"]
+
+
+def test_cli_design_interrupt_eof_pauses_and_abort_exits_2(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "loop-01")
+    commit_all(repo_root)
+    agent_cmd = write_cli_stub_agent(tmp_path / "stub.py")
+
+    # Empty stdin on --yes triggers EOF at design Interrupt -> clean pause (exit 0).
+    eof_result = run_cli(["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd], stdin_text="")
+    assert eof_result.returncode == 0
+    assert "Run paused (" in eof_result.stdout
+    assert_english_only(eof_result.stdout)
+
+    # Resume, try blank revise (should re-prompt), then revise with feedback, then abort (exit 2).
+    abort_result = run_cli(
+        ["resume", "--repo", str(repo_root)],
+        stdin_text="r   \nr add error table\nx\n",
+    )
+    assert abort_result.returncode == 2
+    assert "Revised: add error table" in abort_result.stdout
+    assert "Run aborted" in abort_result.stdout
+    assert_english_only(abort_result.stdout)
+
+
+def test_cli_resume_error_paths_and_initial_design_failure(tmp_path: Path) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     init_git_repo(repo_root)
     write_slice(repo_root, "loop-01")
     commit_all(repo_root)
 
-    missing_result = run_cli(["run", "--repo", str(repo_root), "--yes"])
-    assert missing_result.returncode == 1
-    assert "Error [MISSING_AGENT_CMD]" in missing_result.stderr
-    assert_english_only(missing_result.stderr)
-    branches_after_missing = subprocess.check_output(["git", "-C", str(repo_root), "branch", "--list"], text=True)
-    assert "cw-loop/run-" not in branches_after_missing
+    no_run_result = run_cli(["resume", "--repo", str(repo_root)])
+    assert no_run_result.returncode == 1
+    assert "Error [NO_RESUMABLE_RUN]" in no_run_result.stderr
+    assert_english_only(no_run_result.stderr)
 
+    not_found_result = run_cli(["resume", "--repo", str(repo_root), "does-not-exist"])
+    assert not_found_result.returncode == 1
+    assert "Error [RUN_NOT_FOUND]" in not_found_result.stderr
+
+    missing_agent_result = run_cli(["run", "--repo", str(repo_root), "--yes"])
+    assert missing_agent_result.returncode == 1
+    assert "Error [MISSING_AGENT_CMD]" in missing_agent_result.stderr
+
+    # Initial design artifact failure stays at Interrupt; user can pause via quit.
     broken_cmd = write_cli_stub_agent(tmp_path / "broken.py", fail_design=True)
-    fail_result = run_cli(["run", "--repo", str(repo_root), "--yes", "--agent-cmd", broken_cmd])
-    assert fail_result.returncode == 1
-    assert "Error [INVALID_DESIGN_ARTIFACTS]" in fail_result.stderr
-    assert "Run aborted on cw-loop/run-" in fail_result.stdout
-    assert_english_only(fail_result.stdout)
-    assert_english_only(fail_result.stderr)
+    paused_broken = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", broken_cmd],
+        stdin_text="q\n",
+    )
+    assert paused_broken.returncode == 0
+    assert "INVALID_DESIGN_ARTIFACTS" in paused_broken.stdout
+    assert "Run paused (" in paused_broken.stdout
+
+    run_id_match = re.search(r"Run paused \(([^)]+)\)", paused_broken.stdout)
+    assert run_id_match is not None
+    paused_run_id = run_id_match.group(1)
+
+    # Holding the Run lock in this process causes CLI resume to fail with RUN_LOCKED.
+    with acquire_run_lock(repo_root, paused_run_id):
+        locked_result = run_cli(["resume", "--repo", str(repo_root), paused_run_id])
+        assert locked_result.returncode == 1
+        assert "Error [RUN_LOCKED]" in locked_result.stderr
+
+    # Deleting the Run Branch causes CLI resume to fail with RUN_BRANCH_MISSING.
+    subprocess.run(
+        ["git", "-C", str(repo_root), "branch", "-D", f"cw-loop/run-{paused_run_id}"],
+        check=True,
+        capture_output=True,
+    )
+    missing_branch_result = run_cli(["resume", "--repo", str(repo_root), paused_run_id])
+    assert missing_branch_result.returncode == 1
+    assert "Error [RUN_BRANCH_MISSING]" in missing_branch_result.stderr
 
 
 def test_format_scope_preview_renders_all_sections(tmp_path: Path) -> None:

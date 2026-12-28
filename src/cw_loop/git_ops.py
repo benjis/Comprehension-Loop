@@ -112,6 +112,55 @@ def cleanup_slice_worktree(repo_root: Path, worktree: SliceWorktree) -> None:
     remove_directory_if_empty(worktree.worktree_path.parent)
 
 
+def prune_stale_worktree_state(
+    repo_root: Path,
+    worktree_path: Path | None,
+    slice_branch: str | None,
+) -> None:
+    if worktree_path is not None and worktree_path.exists():
+        subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "prune"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if slice_branch is not None and slice_branch != "":
+        subprocess.run(
+            ["git", "-C", str(repo_root), "branch", "-D", slice_branch],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if worktree_path is not None:
+        remove_directory_if_empty(worktree_path.parent)
+
+
+def resolve_git_common_dir(repo_root: Path) -> Path:
+    completed = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw_dir = completed.stdout.strip()
+    if completed.returncode != 0 or raw_dir == "":
+        error_text = completed.stderr.strip()
+        raise GitOperationError(
+            "GIT_COMMON_DIR_FAILED",
+            f"Failed to resolve Git common directory for '{repo_root}': {error_text}",
+        )
+    candidate_path = Path(raw_dir)
+    if candidate_path.is_absolute():
+        return candidate_path.resolve()
+    return (repo_root / candidate_path).resolve()
+
+
 def stage_and_commit_if_needed(
     worktree: SliceWorktree,
     required_artifact_paths: tuple[str, ...],
