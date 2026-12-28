@@ -24,3 +24,15 @@ Guidelines for coding agents working in `Comprehension-Loop` (`cw-loop`).
 
 - Never commit `.codegraph/`, `.lean-ctx/`, `.venv/`, `.coverage`, `htmlcov/`, `coverage.xml`, or caches (ignored via `.gitignore`).
 - Commit baseline config changes separately from slice `.cw/` design/build artifacts.
+
+## Post-Finish Checklist
+
+Immediately after `finish_build.mjs` succeeds for a slice:
+1. Commit the finalized `.cw/` artifacts cleanly:
+```sh
+git add .cw/ && git commit -m "chore(cw): finish <slice-id> artifacts"
+```
+2. Refresh local code-intelligence indexes (never commit index files):
+```sh
+codegraph sync && lean-ctx index build --root .
+```
