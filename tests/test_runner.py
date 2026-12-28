@@ -1443,8 +1443,18 @@ def test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict(t
             )
         assert conflict_err.value.code == "MERGE_FAILED"
         assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_b
-        merge_head = wt_c.worktree_path / ".git"
-        assert merge_head.exists()
+        merge_head_check = subprocess.run(
+            ["git", "-C", str(wt_c.worktree_path), "rev-parse", "--verify", "-q", "MERGE_HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert merge_head_check.returncode != 0
+        unmerged_files = subprocess.check_output(
+            ["git", "-C", str(wt_c.worktree_path), "diff", "--name-only", "--diff-filter=U"],
+            text=True,
+        ).strip()
+        assert unmerged_files == ""
     finally:
         cleanup_slice_worktree(repo_root, wt_a)
         cleanup_slice_worktree(repo_root, wt_b)
