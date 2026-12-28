@@ -9,6 +9,9 @@ from cw_loop.agent import AgentContractError, resolve_agent_command
 from cw_loop.checkpoint import CheckpointError, RunStatus
 from cw_loop.git_ops import GitOperationError
 from cw_loop.runner import (
+    BuildDecision,
+    BuildDecisionAction,
+    BuildInterruptContext,
     DesignDecision,
     DesignDecisionAction,
     DesignInterruptContext,
@@ -97,13 +100,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             confirmed_scope,
             agent_cmd,
             on_design_interrupt=prompt_design_decision,
+            on_build_interrupt=prompt_build_decision,
             on_event=print,
         )
     except (GitOperationError, CheckpointError) as error:
         print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
         return EXIT_ERROR
 
-    return render_run_outcome(result, repo_path, len(confirmed_queued_ids))
+    return render_run_outcome(result, repo_path)
 
 
 def execute_resume_command(
@@ -115,6 +119,7 @@ def execute_resume_command(
         result = resume_run(
             repo_root=repo_path,
             on_design_interrupt=prompt_design_decision,
+            on_build_interrupt=prompt_build_decision,
             run_id=run_id,
             cli_agent_cmd=cli_agent_cmd,
             on_event=print,
@@ -123,16 +128,29 @@ def execute_resume_command(
         print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
         return EXIT_ERROR
 
-    total_count = len(result.completed_slices) + len(result.skipped_slices)
-    if result.paused_slice_id is not None or result.failed_slice_id is not None:
-        total_count = max(total_count, 1)
-    return render_run_outcome(result, repo_path, total_count)
+    return render_run_outcome(result, repo_path)
 
 
-def render_run_outcome(result: RunResult, repo_path: Path, total_slices: int) -> int:
+def render_run_outcome(result: RunResult, repo_path: Path) -> int:
     merged_count = len(result.completed_slices)
+    total_slices = result.total_slices
 
     if result.status == RunStatus.PAUSED:
+        if len(result.failed_slices) > 0:
+            failed_text = ", ".join(result.failed_slices)
+            if len(result.blocked_slices) > 0:
+                blocked_text = ", ".join(result.blocked_slices)
+            else:
+                blocked_text = "none"
+            print(
+                f"Run paused ({result.run_id}): {merged_count}/{total_slices} completed, "
+                f"{len(result.failed_slices)} failed ({failed_text}), "
+                f"{len(result.blocked_slices)} blocked ({blocked_text}).\n"
+                f"Resume later with:\n"
+                f"  cw-loop resume --repo {repo_path} {result.run_id}"
+            )
+            return EXIT_OK
+
         print(
             f"Run paused ({result.run_id}). Resume later with:\n"
             f"  cw-loop resume --repo {repo_path} {result.run_id}"
@@ -146,19 +164,50 @@ def render_run_outcome(result: RunResult, repo_path: Path, total_slices: int) ->
         )
         return EXIT_CANCELLED
 
-    if result.status == RunStatus.FAILED:
-        print(f"Error [{result.error_code}]: {result.error_message}", file=sys.stderr)
-        print(
-            f"Run aborted on {result.run_branch} "
-            f"({merged_count}/{total_slices} slice(s) merged; temporary worktree cleaned up)."
-        )
-        return EXIT_ERROR
-
     print(
         f"Run completed: {merged_count}/{total_slices} slice(s) merged into "
         f"{result.run_branch} (main branch untouched)."
     )
     return EXIT_OK
+
+
+def prompt_build_decision(context: BuildInterruptContext) -> BuildDecision:
+    if len(context.blocked_downstream) > 0:
+        blocked_text = ", ".join(context.blocked_downstream)
+    else:
+        blocked_text = "none"
+
+    print("")
+    print(f"--- Build Failure Interrupt: {context.slice_id} ---")
+    print(f"Attempts: {context.build_attempts}")
+    print(f"Failure summary: {context.failure_summary}")
+    print(f"Blocked downstream slices: {blocked_text}")
+
+    prompt_text = (
+        "Decision [t] retry / [s] skip / [d] defer (continue independent slices) / "
+        "[x] abort / [q] quit & save: "
+    )
+
+    while True:
+        try:
+            raw_input = input(prompt_text)
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return BuildDecision(action=BuildDecisionAction.QUIT)
+
+        command_token = raw_input.strip().lower()
+        if command_token == "t" or command_token == "retry":
+            return BuildDecision(action=BuildDecisionAction.RETRY)
+        if command_token == "s" or command_token == "skip":
+            return BuildDecision(action=BuildDecisionAction.SKIP)
+        if command_token == "d" or command_token == "defer":
+            return BuildDecision(action=BuildDecisionAction.DEFER)
+        if command_token == "x" or command_token == "abort":
+            return BuildDecision(action=BuildDecisionAction.ABORT)
+        if command_token == "q" or command_token == "quit":
+            return BuildDecision(action=BuildDecisionAction.QUIT)
+
+        print("Invalid input. Enter t, s, d, x, or q.")
 
 
 def prompt_design_decision(context: DesignInterruptContext) -> DesignDecision:

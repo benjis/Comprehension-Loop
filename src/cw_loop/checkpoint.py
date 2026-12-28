@@ -47,6 +47,7 @@ class SliceState:
     blocked_by: tuple[str, ...]
     status: SliceStatus
     design_attempts: int
+    build_attempts: int
     worktree_path: str | None
     slice_branch: str | None
     base_commit: str | None
@@ -131,9 +132,9 @@ def create_run_checkpoint(
                     """
                     INSERT INTO slice_states (
                         run_id, slice_id, order_index, blocked_by_json, status,
-                        design_attempts, worktree_path, slice_branch, base_commit,
+                        design_attempts, build_attempts, worktree_path, slice_branch, base_commit,
                         merged_commit, design_snapshot, last_feedback, error_code, error_message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -141,6 +142,7 @@ def create_run_checkpoint(
                         order_index,
                         blocked_by_json,
                         SliceStatus.PENDING.value,
+                        0,
                         0,
                         None,
                         None,
@@ -159,6 +161,7 @@ def create_run_checkpoint(
                         blocked_by=planned_slice.blocked_by,
                         status=SliceStatus.PENDING,
                         design_attempts=0,
+                        build_attempts=0,
                         worktree_path=None,
                         slice_branch=None,
                         base_commit=None,
@@ -237,6 +240,7 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                 UPDATE slice_states
                 SET status = ?,
                     design_attempts = ?,
+                    build_attempts = ?,
                     worktree_path = ?,
                     slice_branch = ?,
                     base_commit = ?,
@@ -250,6 +254,7 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                 (
                     slice_state.status.value,
                     slice_state.design_attempts,
+                    slice_state.build_attempts,
                     slice_state.worktree_path,
                     slice_state.slice_branch,
                     slice_state.base_commit,
@@ -341,6 +346,7 @@ def initialize_checkpoint_schema(connection: sqlite3.Connection) -> None:
                 blocked_by_json TEXT NOT NULL,
                 status TEXT NOT NULL,
                 design_attempts INTEGER NOT NULL DEFAULT 0,
+                build_attempts INTEGER NOT NULL DEFAULT 0,
                 worktree_path TEXT,
                 slice_branch TEXT,
                 base_commit TEXT,
@@ -352,6 +358,18 @@ def initialize_checkpoint_schema(connection: sqlite3.Connection) -> None:
                 PRIMARY KEY (run_id, slice_id)
             )
             """
+        )
+        ensure_slice_states_columns(connection)
+
+
+def ensure_slice_states_columns(connection: sqlite3.Connection) -> None:
+    rows = connection.execute("PRAGMA table_info(slice_states)").fetchall()
+    existing_columns: set[str] = set()
+    for row in rows:
+        existing_columns.add(str(row["name"]))
+    if "build_attempts" not in existing_columns:
+        connection.execute(
+            "ALTER TABLE slice_states ADD COLUMN build_attempts INTEGER NOT NULL DEFAULT 0"
         )
 
 
@@ -418,6 +436,7 @@ def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[Sli
             blocked_by=blocked_by,
             status=SliceStatus(str(row["status"])),
             design_attempts=int(row["design_attempts"]),
+            build_attempts=int(row["build_attempts"]),
             worktree_path=row["worktree_path"],
             slice_branch=row["slice_branch"],
             base_commit=row["base_commit"],

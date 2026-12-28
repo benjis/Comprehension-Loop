@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
     assert created.status == RunStatus.RUNNING
     assert len(created.slices) == 2
     assert created.slices[0].status == SliceStatus.PENDING
+    assert created.slices[0].build_attempts == 0
     assert created.slices[1].blocked_by == ("slice-01",)
 
     common_dir = resolve_git_common_dir(repo_root)
@@ -67,6 +69,7 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
         blocked_by=(),
         status=SliceStatus.AWAITING_DESIGN_APPROVAL,
         design_attempts=2,
+        build_attempts=1,
         worktree_path="/tmp/wt/slice-01",
         slice_branch="cw-loop/work-run-slice-01",
         base_commit="abc123",
@@ -84,6 +87,7 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
     assert reloaded.agent_cmd == "python3 stub2.py"
     assert reloaded.slices[0].status == SliceStatus.AWAITING_DESIGN_APPROVAL
     assert reloaded.slices[0].design_attempts == 2
+    assert reloaded.slices[0].build_attempts == 1
     assert reloaded.slices[0].design_snapshot == "# Design 01\n\nDetails.\n"
     assert reloaded.slices[0].last_feedback == "add edge cases"
 
@@ -147,3 +151,84 @@ def test_checkpoint_run_lock_prevents_concurrent_reentry(tmp_path: Path) -> None
     # After lock release, the unlocked RUNNING checkpoint is resumable again.
     recovered = load_run_checkpoint(repo_root, active_run.run_id)
     assert recovered.run_id == active_run.run_id
+
+
+def test_checkpoint_migrates_legacy_db_missing_build_attempts_column(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+
+    common_dir = resolve_git_common_dir(repo_root)
+    db_path = common_dir / "cw-loop" / "runs.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
+    with connection:
+        connection.execute(
+            """
+            CREATE TABLE meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '1')")
+        connection.execute(
+            """
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                repo_root TEXT NOT NULL,
+                run_branch TEXT NOT NULL,
+                agent_cmd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE slice_states (
+                run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                slice_id TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                blocked_by_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                design_attempts INTEGER NOT NULL DEFAULT 0,
+                worktree_path TEXT,
+                slice_branch TEXT,
+                base_commit TEXT,
+                merged_commit TEXT,
+                design_snapshot TEXT,
+                last_feedback TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                PRIMARY KEY (run_id, slice_id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO runs (run_id, repo_root, run_branch, agent_cmd, status, created_at, updated_at)
+            VALUES ('legacy-run', ?, 'cw-loop/run-legacy', 'echo ok', 'paused', '2026-12-28T00:00:00+00:00', '2026-12-28T00:00:00+00:00')
+            """,
+            (str(repo_root.resolve()),),
+        )
+        connection.execute(
+            """
+            INSERT INTO slice_states (
+                run_id, slice_id, order_index, blocked_by_json, status, design_attempts
+            ) VALUES ('legacy-run', 'slice-legacy', 0, '[]', 'awaiting_design_approval', 1)
+            """
+        )
+    connection.close()
+
+    migrated = load_run_checkpoint(repo_root, "legacy-run")
+    assert migrated.slices[0].slice_id == "slice-legacy"
+    assert migrated.slices[0].build_attempts == 0
+
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        columns = [row[1] for row in verify_conn.execute("PRAGMA table_info(slice_states)").fetchall()]
+    finally:
+        verify_conn.close()
+    assert "build_attempts" in columns

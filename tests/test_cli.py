@@ -379,3 +379,114 @@ def test_format_scope_preview_renders_all_sections(tmp_path: Path) -> None:
     assert "Run Scope Preview" in preview
     assert "[pending]" in preview
     assert_english_only(preview)
+
+
+def test_cli_build_retry_defer_eof_and_resume_unblock(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b", blocked_by="slice-a")
+    write_slice(repo_root, "slice-c")
+    commit_all(repo_root)
+
+    flag_file = tmp_path / "allow_a.txt"
+    flag_file.write_text("fail", encoding="utf-8")
+    agent_script = tmp_path / "cli_flaky.py"
+    agent_script.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+allow_a = Path({str(flag_file)!r}).read_text(encoding="utf-8").strip()
+
+if phase == "design":
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n", encoding="utf-8")
+elif phase == "build":
+    if slice_id == "slice-a" and allow_a != "ok":
+        sys.stdout.write("pytest failed: test_login\\n")
+        sys.exit(1)
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    (worktree / f"{{slice_id.replace('-', '_')}}.txt").write_text("ok\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    agent_cmd = f"{sys.executable} {agent_script}"
+
+    # Run 1: approve slice-a -> fails twice -> invalid input -> defer (d) -> approve slice-c -> paused with failed/blocked summary.
+    first_result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin_text="a\nbad\nd\na\n",
+    )
+    assert first_result.returncode == 0
+    assert "retrying once with failure summary" in first_result.stdout
+    assert "--- Build Failure Interrupt: slice-a ---" in first_result.stdout
+    assert "Attempts: 2" in first_result.stdout
+    assert "Blocked downstream slices: slice-b" in first_result.stdout
+    assert "Invalid input." in first_result.stdout
+    assert "1/3 completed, 1 failed (slice-a), 1 blocked (slice-b)." in first_result.stdout
+    assert_english_only(first_result.stdout)
+
+    # Resume 1 with EOF at Build Failure Interrupt -> clean pause (exit 0).
+    eof_result = run_cli(["resume", "--repo", str(repo_root)], stdin_text="")
+    assert eof_result.returncode == 0
+    assert "--- Build Failure Interrupt: slice-a ---" in eof_result.stdout
+    assert "Run paused (" in eof_result.stdout
+    assert_english_only(eof_result.stdout)
+
+    # Resume 2: fix slice-a -> retry (t) -> slice-b unblocks -> approve -> completed 3/3.
+    flag_file.write_text("ok", encoding="utf-8")
+    final_result = run_cli(["resume", "--repo", str(repo_root)], stdin_text="t\na\n")
+    assert final_result.returncode == 0
+    assert "Run completed: 3/3 slice(s) merged into cw-loop/run-" in final_result.stdout
+    assert_english_only(final_result.stdout)
+
+
+def test_cli_build_interrupt_abort_exits_2(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    commit_all(repo_root)
+
+    agent_script = tmp_path / "cli_abort.py"
+    agent_script.write_text(
+        """
+import os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+if phase == "design":
+    (slice_dir / "design.md").write_text("# Design\\n", encoding="utf-8")
+else:
+    sys.stderr.write("broken build")
+    sys.exit(3)
+""",
+        encoding="utf-8",
+    )
+    agent_cmd = f"{sys.executable} {agent_script}"
+
+    abort_result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin_text="a\nx\n",
+    )
+    assert abort_result.returncode == 2
+    assert "--- Build Failure Interrupt: slice-a ---" in abort_result.stdout
+    assert "Run aborted on cw-loop/run-" in abort_result.stdout
+    assert_english_only(abort_result.stdout)

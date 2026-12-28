@@ -13,10 +13,13 @@ from cw_loop.scope import COMPLETED_STATUSES
 
 AGENT_CMD_ENV_VAR = "CW_LOOP_AGENT_CMD"
 FEEDBACK_ENV_VAR = "CW_LOOP_FEEDBACK"
+FAILURE_SUMMARY_ENV_VAR = "CW_LOOP_FAILURE_SUMMARY"
 ALLOWED_PLACEHOLDERS = frozenset({"phase", "slice_id", "worktree"})
 PLACEHOLDER_PATTERN = re.compile(r"\{([^{}]+)\}")
 DETAILS_BLOCK_PATTERN = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
 DEFAULT_DESIGN_SUMMARY_MAX_LINES = 20
+MAX_FAILURE_SUMMARY_LINES = 20
+MAX_FAILURE_SUMMARY_CHARS = 2000
 
 
 class AgentPhase(str, Enum):
@@ -32,6 +35,7 @@ class AgentInvocation:
     run_branch: str
     repo_root: Path
     feedback: str | None = None
+    failure_summary: str | None = None
 
 
 class AgentContractError(Exception):
@@ -95,9 +99,9 @@ def run_headless_agent(command_template: str, invocation: AgentInvocation) -> No
         ) from error
 
     if completed.returncode != 0:
-        stderr_preview = completed.stderr.strip()
-        if stderr_preview != "":
-            detail_text = f" ({stderr_preview})"
+        failure_detail = format_agent_failure_detail(completed.stderr, completed.stdout)
+        if failure_detail != "":
+            detail_text = f" ({failure_detail})"
         else:
             detail_text = ""
         raise AgentContractError(
@@ -107,6 +111,65 @@ def run_headless_agent(command_template: str, invocation: AgentInvocation) -> No
                 f"during {invocation.phase.value} with exit code {completed.returncode}{detail_text}."
             ),
         )
+
+
+def format_agent_failure_detail(stderr_text: str, stdout_text: str) -> str:
+    cleaned_stderr = stderr_text.strip()
+    cleaned_stdout = stdout_text.strip()
+
+    if cleaned_stderr == "" and cleaned_stdout == "":
+        return ""
+    if cleaned_stderr != "" and cleaned_stdout == "":
+        return truncate_tail_text(cleaned_stderr, MAX_FAILURE_SUMMARY_LINES, MAX_FAILURE_SUMMARY_CHARS)
+    if cleaned_stderr == "" and cleaned_stdout != "":
+        return truncate_tail_text(cleaned_stdout, MAX_FAILURE_SUMMARY_LINES, MAX_FAILURE_SUMMARY_CHARS)
+
+    stderr_header = "stderr:\n"
+    stdout_header = "\nstdout:\n"
+    header_chars = len(stderr_header) + len(stdout_header)
+    available_lines = max(2, MAX_FAILURE_SUMMARY_LINES - 2)
+    available_chars = max(2, MAX_FAILURE_SUMMARY_CHARS - header_chars)
+
+    stderr_line_count = len(cleaned_stderr.splitlines())
+    stdout_line_count = len(cleaned_stdout.splitlines())
+    stderr_line_budget, stdout_line_budget = split_tail_budget(
+        stderr_line_count,
+        stdout_line_count,
+        available_lines,
+    )
+    stderr_char_budget, stdout_char_budget = split_tail_budget(
+        len(cleaned_stderr),
+        len(cleaned_stdout),
+        available_chars,
+    )
+
+    stderr_tail = truncate_tail_text(cleaned_stderr, stderr_line_budget, stderr_char_budget)
+    stdout_tail = truncate_tail_text(cleaned_stdout, stdout_line_budget, stdout_char_budget)
+    return f"{stderr_header}{stderr_tail}{stdout_header}{stdout_tail}"
+
+
+def split_tail_budget(first_size: int, second_size: int, total_budget: int) -> tuple[int, int]:
+    half_budget = total_budget // 2
+    if first_size <= half_budget:
+        return first_size, total_budget - first_size
+    if second_size <= half_budget:
+        return total_budget - second_size, second_size
+    first_budget = half_budget
+    second_budget = total_budget - half_budget
+    return first_budget, second_budget
+
+
+def truncate_tail_text(text: str, max_lines: int, max_chars: int) -> str:
+    cleaned = text.strip()
+    if cleaned == "" or max_lines <= 0 or max_chars <= 0:
+        return ""
+    lines = cleaned.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        return joined[-max_chars:]
+    return joined
 
 
 def verify_design_artifacts(worktree_path: Path, slice_id: str) -> None:
@@ -229,6 +292,15 @@ def build_subprocess_environment(invocation: AgentInvocation) -> dict[str, str]:
         environment[FEEDBACK_ENV_VAR] = invocation.feedback.strip()
     else:
         environment.pop(FEEDBACK_ENV_VAR, None)
+
+    if invocation.phase == AgentPhase.BUILD and invocation.failure_summary is not None:
+        cleaned_summary = invocation.failure_summary.strip()
+        if cleaned_summary != "":
+            environment[FAILURE_SUMMARY_ENV_VAR] = cleaned_summary
+        else:
+            environment.pop(FAILURE_SUMMARY_ENV_VAR, None)
+    else:
+        environment.pop(FAILURE_SUMMARY_ENV_VAR, None)
     return environment
 
 
@@ -260,6 +332,17 @@ def build_stdin_prompt(invocation: AgentInvocation) -> str:
             lines.append(f"  {cleaned_feedback}")
             lines.append(
                 f"Revise .cw/slices/{invocation.slice_id}/design.md to address the feedback above."
+            )
+
+    if invocation.phase == AgentPhase.BUILD and invocation.failure_summary is not None:
+        cleaned_summary = invocation.failure_summary.strip()
+        if cleaned_summary != "":
+            lines.append("Previous Build Failure Summary:")
+            for summary_line in cleaned_summary.splitlines():
+                lines.append(f"  {summary_line}")
+            lines.append(
+                "Fix the failure above, complete the implementation and verification, "
+                "and ensure all required CW artifacts are valid."
             )
     return "\n".join(lines) + "\n"
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -42,12 +43,32 @@ from cw_loop.git_ops import (
 )
 from cw_loop.scope import PlannedSlice, RunScope, SliceClassification, resolve_git_repository_root
 
+MAX_AUTO_BUILD_ATTEMPTS = 2
+IN_PROGRESS_SLICE_STATUSES = frozenset(
+    {
+        SliceStatus.DESIGNING,
+        SliceStatus.AWAITING_DESIGN_APPROVAL,
+        SliceStatus.DESIGN_APPROVED,
+        SliceStatus.BUILDING,
+    }
+)
+SATISFIED_DEPENDENCY_STATUSES = frozenset({SliceStatus.COMPLETED, SliceStatus.SKIPPED})
+TERMINAL_SLICE_STATUSES = frozenset({SliceStatus.COMPLETED, SliceStatus.SKIPPED})
+
 
 class DesignDecisionAction(str, Enum):
     APPROVE = "approve"
     REVISE = "revise"
     RETRY = "retry"
     SKIP = "skip"
+    ABORT = "abort"
+    QUIT = "quit"
+
+
+class BuildDecisionAction(str, Enum):
+    RETRY = "retry"
+    SKIP = "skip"
+    DEFER = "defer"
     ABORT = "abort"
     QUIT = "quit"
 
@@ -72,6 +93,23 @@ class DesignDecision:
 
 
 @dataclass(frozen=True)
+class BuildInterruptContext:
+    run_id: str
+    run_branch: str
+    slice_id: str
+    slice_index: int
+    total_slices: int
+    build_attempts: int
+    failure_summary: str
+    blocked_downstream: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BuildDecision:
+    action: BuildDecisionAction
+
+
+@dataclass(frozen=True)
 class SliceExecutionRecord:
     slice_id: str
     merged_commit: str
@@ -82,18 +120,19 @@ class RunResult:
     run_id: str
     run_branch: str
     status: RunStatus
+    total_slices: int
     completed_slices: tuple[SliceExecutionRecord, ...]
     skipped_slices: tuple[str, ...]
+    failed_slices: tuple[str, ...]
+    blocked_slices: tuple[str, ...]
     paused_slice_id: str | None
-    failed_slice_id: str | None
-    error_code: str | None
-    error_message: str | None
 
 
 def run_serial_loop(
     scope: RunScope,
     agent_cmd: str,
     on_design_interrupt: Callable[[DesignInterruptContext], DesignDecision],
+    on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
     on_event: Callable[[str], None] | None = None,
 ) -> RunResult:
     run_id = generate_run_id()
@@ -110,12 +149,13 @@ def run_serial_loop(
     )
 
     with acquire_run_lock(scope.repo_root, run_id):
-        return execute_run_state(run_state, on_design_interrupt, on_event)
+        return execute_run_state(run_state, on_design_interrupt, on_build_interrupt, on_event)
 
 
 def resume_run(
     repo_root: Path,
     on_design_interrupt: Callable[[DesignInterruptContext], DesignDecision],
+    on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
     run_id: str | None = None,
     cli_agent_cmd: str | None = None,
     on_event: Callable[[str], None] | None = None,
@@ -147,39 +187,114 @@ def resume_run(
             status=RunStatus.RUNNING,
             agent_cmd=effective_agent_cmd,
         )
-        return execute_run_state(active_state, on_design_interrupt, on_event)
+        return execute_run_state(active_state, on_design_interrupt, on_build_interrupt, on_event)
 
 
 def execute_run_state(
     run_state: RunState,
     on_design_interrupt: Callable[[DesignInterruptContext], DesignDecision],
+    on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
     on_event: Callable[[str], None] | None,
 ) -> RunResult:
     repo_root = run_state.repo_root
     run_id = run_state.run_id
     run_branch = run_state.run_branch
     agent_cmd = run_state.agent_cmd
-    total_slices = len(run_state.slices)
 
-    completed_records = extract_completed_records(run_state.slices)
-    skipped_slice_ids = extract_skipped_slice_ids(run_state.slices)
+    ordered_slice_ids: list[str] = []
+    slice_map: dict[str, SliceState] = {}
+    slice_position_by_id: dict[str, int] = {}
+    for index, slice_state in enumerate(run_state.slices, start=1):
+        ordered_slice_ids.append(slice_state.slice_id)
+        slice_map[slice_state.slice_id] = slice_state
+        slice_position_by_id[slice_state.slice_id] = index
 
-    for slice_index, initial_slice in enumerate(run_state.slices, start=1):
-        if initial_slice.status == SliceStatus.COMPLETED or initial_slice.status == SliceStatus.SKIPPED:
+    total_slices = len(ordered_slice_ids)
+    deferred_slice_ids: set[str] = set()
+
+    while True:
+        selected_slice = select_next_slice(ordered_slice_ids, slice_map, deferred_slice_ids)
+        if selected_slice is None:
+            failed_ids = collect_failed_slice_ids(ordered_slice_ids, slice_map)
+            if len(failed_ids) > 0:
+                save_run_status(repo_root, run_id, RunStatus.PAUSED)
+                return build_run_result(
+                    run_id=run_id,
+                    run_branch=run_branch,
+                    status=RunStatus.PAUSED,
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
+                    paused_slice_id=failed_ids[0],
+                )
+            save_run_status(repo_root, run_id, RunStatus.COMPLETED)
+            return build_run_result(
+                run_id=run_id,
+                run_branch=run_branch,
+                status=RunStatus.COMPLETED,
+                ordered_slice_ids=ordered_slice_ids,
+                slice_map=slice_map,
+                paused_slice_id=None,
+            )
+
+        slice_index = slice_position_by_id[selected_slice.slice_id]
+
+        if selected_slice.status == SliceStatus.FAILED:
+            outcome, updated_failed = handle_build_interrupt_loop(
+                repo_root=repo_root,
+                run_id=run_id,
+                run_branch=run_branch,
+                agent_cmd=agent_cmd,
+                slice_state=selected_slice,
+                slice_index=slice_index,
+                total_slices=total_slices,
+                ordered_slice_ids=ordered_slice_ids,
+                slice_map=slice_map,
+                deferred_slice_ids=deferred_slice_ids,
+                on_build_interrupt=on_build_interrupt,
+                on_event=on_event,
+            )
+            slice_map[updated_failed.slice_id] = updated_failed
+            if outcome == "quit":
+                save_run_status(repo_root, run_id, RunStatus.PAUSED)
+                return build_run_result(
+                    run_id=run_id,
+                    run_branch=run_branch,
+                    status=RunStatus.PAUSED,
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
+                    paused_slice_id=updated_failed.slice_id,
+                )
+            if outcome == "abort":
+                save_run_status(repo_root, run_id, RunStatus.ABORTED)
+                return build_run_result(
+                    run_id=run_id,
+                    run_branch=run_branch,
+                    status=RunStatus.ABORTED,
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
+                    paused_slice_id=None,
+                )
             continue
 
+        is_resumed_building = selected_slice.status == SliceStatus.BUILDING
         current_slice, worktree = prepare_slice_for_execution(
             repo_root=repo_root,
             run_id=run_id,
             run_branch=run_branch,
             agent_cmd=agent_cmd,
-            slice_state=initial_slice,
+            slice_state=selected_slice,
             slice_index=slice_index,
             total_slices=total_slices,
             on_event=on_event,
         )
+        slice_map[current_slice.slice_id] = current_slice
 
         if current_slice.status == SliceStatus.AWAITING_DESIGN_APPROVAL:
+            remaining_slices = collect_remaining_non_terminal_slices(
+                current_slice.slice_id,
+                ordered_slice_ids,
+                slice_map,
+            )
             interrupt_outcome, current_slice = handle_design_interrupt_loop(
                 repo_root=repo_root,
                 run_id=run_id,
@@ -189,41 +304,42 @@ def execute_run_state(
                 worktree=worktree,
                 slice_index=slice_index,
                 total_slices=total_slices,
-                remaining_slices=run_state.slices[slice_index:],
+                remaining_slices=remaining_slices,
                 on_design_interrupt=on_design_interrupt,
                 on_event=on_event,
             )
+            slice_map[current_slice.slice_id] = current_slice
             if interrupt_outcome == DesignDecisionAction.QUIT:
                 save_run_status(repo_root, run_id, RunStatus.PAUSED)
-                return RunResult(
+                return build_run_result(
                     run_id=run_id,
                     run_branch=run_branch,
                     status=RunStatus.PAUSED,
-                    completed_slices=tuple(completed_records),
-                    skipped_slices=tuple(skipped_slice_ids),
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
                     paused_slice_id=current_slice.slice_id,
-                    failed_slice_id=None,
-                    error_code=None,
-                    error_message=None,
                 )
             if interrupt_outcome == DesignDecisionAction.ABORT:
                 save_run_status(repo_root, run_id, RunStatus.ABORTED)
-                return RunResult(
+                return build_run_result(
                     run_id=run_id,
                     run_branch=run_branch,
                     status=RunStatus.ABORTED,
-                    completed_slices=tuple(completed_records),
-                    skipped_slices=tuple(skipped_slice_ids),
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
                     paused_slice_id=None,
-                    failed_slice_id=None,
-                    error_code=None,
-                    error_message=None,
                 )
             if interrupt_outcome == DesignDecisionAction.SKIP:
-                skipped_slice_ids.append(current_slice.slice_id)
                 continue
 
-        build_record, failure_error = execute_build_and_merge(
+        initial_failure_summary: str | None = None
+        if is_resumed_building:
+            initial_failure_summary = format_slice_error(
+                current_slice.error_code,
+                current_slice.error_message,
+            )
+
+        after_build_slice = execute_build_with_retry(
             repo_root=repo_root,
             run_id=run_id,
             run_branch=run_branch,
@@ -232,35 +348,174 @@ def execute_run_state(
             worktree=worktree,
             slice_index=slice_index,
             total_slices=total_slices,
+            allow_auto_retry=True,
+            increment_first_attempt=(not is_resumed_building),
+            initial_failure_summary=initial_failure_summary,
             on_event=on_event,
         )
-        if failure_error is not None:
-            save_run_status(repo_root, run_id, RunStatus.FAILED)
-            return RunResult(
+        slice_map[after_build_slice.slice_id] = after_build_slice
+
+        if after_build_slice.status == SliceStatus.FAILED:
+            outcome, resolved_slice = handle_build_interrupt_loop(
+                repo_root=repo_root,
                 run_id=run_id,
                 run_branch=run_branch,
-                status=RunStatus.FAILED,
-                completed_slices=tuple(completed_records),
-                skipped_slices=tuple(skipped_slice_ids),
-                paused_slice_id=None,
-                failed_slice_id=current_slice.slice_id,
-                error_code=failure_error.code,
-                error_message=failure_error.message,
+                agent_cmd=agent_cmd,
+                slice_state=after_build_slice,
+                slice_index=slice_index,
+                total_slices=total_slices,
+                ordered_slice_ids=ordered_slice_ids,
+                slice_map=slice_map,
+                deferred_slice_ids=deferred_slice_ids,
+                on_build_interrupt=on_build_interrupt,
+                on_event=on_event,
             )
-        if build_record is not None:
-            completed_records.append(build_record)
+            slice_map[resolved_slice.slice_id] = resolved_slice
+            if outcome == "quit":
+                save_run_status(repo_root, run_id, RunStatus.PAUSED)
+                return build_run_result(
+                    run_id=run_id,
+                    run_branch=run_branch,
+                    status=RunStatus.PAUSED,
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
+                    paused_slice_id=resolved_slice.slice_id,
+                )
+            if outcome == "abort":
+                save_run_status(repo_root, run_id, RunStatus.ABORTED)
+                return build_run_result(
+                    run_id=run_id,
+                    run_branch=run_branch,
+                    status=RunStatus.ABORTED,
+                    ordered_slice_ids=ordered_slice_ids,
+                    slice_map=slice_map,
+                    paused_slice_id=None,
+                )
 
-    save_run_status(repo_root, run_id, RunStatus.COMPLETED)
+
+def select_next_slice(
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+    deferred_slice_ids: set[str],
+) -> SliceState | None:
+    for slice_id in ordered_slice_ids:
+        slice_state = slice_map[slice_id]
+        if slice_state.status in IN_PROGRESS_SLICE_STATUSES:
+            return slice_state
+
+    for slice_id in ordered_slice_ids:
+        slice_state = slice_map[slice_id]
+        if slice_state.status == SliceStatus.FAILED and slice_id not in deferred_slice_ids:
+            return slice_state
+
+    for slice_id in ordered_slice_ids:
+        slice_state = slice_map[slice_id]
+        if slice_state.status != SliceStatus.PENDING:
+            continue
+        if are_slice_dependencies_satisfied(slice_state, slice_map):
+            return slice_state
+
+    return None
+
+
+def are_slice_dependencies_satisfied(
+    slice_state: SliceState,
+    slice_map: dict[str, SliceState],
+) -> bool:
+    for dependency_id in slice_state.blocked_by:
+        if dependency_id not in slice_map:
+            continue
+        dependency_state = slice_map[dependency_id]
+        if dependency_state.status not in SATISFIED_DEPENDENCY_STATUSES:
+            return False
+    return True
+
+
+def compute_blocked_downstream_ids(
+    root_failed_slice_id: str,
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+) -> tuple[str, ...]:
+    dependents_by_id: dict[str, list[str]] = {}
+    for slice_id in ordered_slice_ids:
+        dependents_by_id[slice_id] = []
+    for slice_id in ordered_slice_ids:
+        slice_state = slice_map[slice_id]
+        for dependency_id in slice_state.blocked_by:
+            if dependency_id in dependents_by_id:
+                dependents_by_id[dependency_id].append(slice_id)
+
+    visited: set[str] = set()
+    queue: deque[str] = deque([root_failed_slice_id])
+    while len(queue) > 0:
+        current_id = queue.popleft()
+        for dependent_id in dependents_by_id.get(current_id, []):
+            if dependent_id in visited:
+                continue
+            dependent_state = slice_map[dependent_id]
+            if dependent_state.status in TERMINAL_SLICE_STATUSES:
+                continue
+            visited.add(dependent_id)
+            queue.append(dependent_id)
+
+    ordered_blocked: list[str] = []
+    for slice_id in ordered_slice_ids:
+        if slice_id in visited:
+            ordered_blocked.append(slice_id)
+    return tuple(ordered_blocked)
+
+
+def collect_all_blocked_slice_ids(
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+    failed_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    blocked_set: set[str] = set()
+    for failed_id in failed_ids:
+        downstream = compute_blocked_downstream_ids(failed_id, ordered_slice_ids, slice_map)
+        for downstream_id in downstream:
+            blocked_set.add(downstream_id)
+    ordered_blocked: list[str] = []
+    for slice_id in ordered_slice_ids:
+        if slice_id in blocked_set:
+            ordered_blocked.append(slice_id)
+    return tuple(ordered_blocked)
+
+
+def collect_failed_slice_ids(
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+) -> tuple[str, ...]:
+    failed_ids: list[str] = []
+    for slice_id in ordered_slice_ids:
+        if slice_map[slice_id].status == SliceStatus.FAILED:
+            failed_ids.append(slice_id)
+    return tuple(failed_ids)
+
+
+def build_run_result(
+    run_id: str,
+    run_branch: str,
+    status: RunStatus,
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+    paused_slice_id: str | None,
+) -> RunResult:
+    ordered_states = tuple(slice_map[slice_id] for slice_id in ordered_slice_ids)
+    completed_records = extract_completed_records(ordered_states)
+    skipped_ids = extract_skipped_slice_ids(ordered_states)
+    failed_ids = collect_failed_slice_ids(ordered_slice_ids, slice_map)
+    blocked_ids = collect_all_blocked_slice_ids(ordered_slice_ids, slice_map, failed_ids)
     return RunResult(
         run_id=run_id,
         run_branch=run_branch,
-        status=RunStatus.COMPLETED,
+        status=status,
+        total_slices=len(ordered_slice_ids),
         completed_slices=tuple(completed_records),
-        skipped_slices=tuple(skipped_slice_ids),
-        paused_slice_id=None,
-        failed_slice_id=None,
-        error_code=None,
-        error_message=None,
+        skipped_slices=tuple(skipped_ids),
+        failed_slices=failed_ids,
+        blocked_slices=blocked_ids,
+        paused_slice_id=paused_slice_id,
     )
 
 
@@ -365,21 +620,18 @@ def prepare_slice_for_execution(
             f"Warning: Recreating worktree for approved slice '{slice_id}' from {run_branch}.",
         )
         worktree = recreate_clean_worktree(repo_root, run_id, run_branch, slice_state)
-        if slice_state.design_snapshot is not None and slice_state.design_snapshot.strip() != "":
-            write_design_snapshot(worktree.worktree_path, slice_id, slice_state.design_snapshot)
+        restore_design_snapshot_if_present(worktree.worktree_path, slice_state)
         healed_state = bind_worktree_to_slice(slice_state, worktree, SliceStatus.DESIGN_APPROVED)
         save_slice_checkpoint(repo_root, run_id, healed_state)
         return healed_state, worktree
 
-    # BUILDING crash recovery: always start from a clean worktree with the approved snapshot.
     emit_event(
         on_event,
         f"Warning: Recovering interrupted build for '{slice_id}' on a clean worktree from {run_branch}.",
     )
     worktree = recreate_clean_worktree(repo_root, run_id, run_branch, slice_state)
-    if slice_state.design_snapshot is not None and slice_state.design_snapshot.strip() != "":
-        write_design_snapshot(worktree.worktree_path, slice_id, slice_state.design_snapshot)
-    healed_state = bind_worktree_to_slice(slice_state, worktree, SliceStatus.DESIGN_APPROVED)
+    restore_design_snapshot_if_present(worktree.worktree_path, slice_state)
+    healed_state = bind_worktree_to_slice(slice_state, worktree, SliceStatus.BUILDING)
     save_slice_checkpoint(repo_root, run_id, healed_state)
     return healed_state, worktree
 
@@ -582,7 +834,111 @@ def handle_design_interrupt_loop(
         return DesignDecisionAction.QUIT, current_state
 
 
-def execute_build_and_merge(
+def handle_build_interrupt_loop(
+    repo_root: Path,
+    run_id: str,
+    run_branch: str,
+    agent_cmd: str,
+    slice_state: SliceState,
+    slice_index: int,
+    total_slices: int,
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+    deferred_slice_ids: set[str],
+    on_build_interrupt: Callable[[BuildInterruptContext], BuildDecision],
+    on_event: Callable[[str], None] | None,
+) -> tuple[str, SliceState]:
+    current_state = slice_state
+
+    while True:
+        blocked_downstream = compute_blocked_downstream_ids(
+            current_state.slice_id,
+            ordered_slice_ids,
+            slice_map,
+        )
+        failure_summary = format_slice_error(current_state.error_code, current_state.error_message)
+        if failure_summary is None:
+            failure_summary = "Unknown build failure."
+
+        interrupt_context = BuildInterruptContext(
+            run_id=run_id,
+            run_branch=run_branch,
+            slice_id=current_state.slice_id,
+            slice_index=slice_index,
+            total_slices=total_slices,
+            build_attempts=current_state.build_attempts,
+            failure_summary=failure_summary,
+            blocked_downstream=blocked_downstream,
+        )
+        decision = on_build_interrupt(interrupt_context)
+
+        if decision.action == BuildDecisionAction.RETRY:
+            retry_worktree = recreate_clean_worktree(repo_root, run_id, run_branch, current_state)
+            restore_design_snapshot_if_present(retry_worktree.worktree_path, current_state)
+            retrying_state = bind_worktree_to_slice(current_state, retry_worktree, SliceStatus.BUILDING)
+            after_retry = execute_build_with_retry(
+                repo_root=repo_root,
+                run_id=run_id,
+                run_branch=run_branch,
+                agent_cmd=agent_cmd,
+                slice_state=retrying_state,
+                worktree=retry_worktree,
+                slice_index=slice_index,
+                total_slices=total_slices,
+                allow_auto_retry=False,
+                increment_first_attempt=True,
+                initial_failure_summary=failure_summary,
+                on_event=on_event,
+            )
+            slice_map[after_retry.slice_id] = after_retry
+            if after_retry.status == SliceStatus.COMPLETED:
+                return "continue", after_retry
+            current_state = after_retry
+            continue
+
+        if decision.action == BuildDecisionAction.SKIP:
+            skipped_state = replace(
+                current_state,
+                status=SliceStatus.SKIPPED,
+                worktree_path=None,
+                slice_branch=None,
+                base_commit=None,
+                error_code=None,
+                error_message=None,
+            )
+            save_slice_checkpoint(repo_root, run_id, skipped_state)
+            emit_event(
+                on_event,
+                f"[{slice_index}/{total_slices}] {current_state.slice_id}: skipped by user",
+            )
+            remaining_slices = collect_remaining_non_terminal_slices(
+                current_state.slice_id,
+                ordered_slice_ids,
+                slice_map,
+            )
+            emit_skip_dependency_warnings(current_state.slice_id, remaining_slices, on_event)
+            return "continue", skipped_state
+
+        if decision.action == BuildDecisionAction.DEFER:
+            deferred_slice_ids.add(current_state.slice_id)
+            if len(blocked_downstream) > 0:
+                downstream_text = ", ".join(blocked_downstream)
+            else:
+                downstream_text = "none"
+            emit_event(
+                on_event,
+                f"[{slice_index}/{total_slices}] {current_state.slice_id}: suspended (failed); "
+                f"downstream blocked: {downstream_text}. Continuing independent slices...",
+            )
+            return "continue", current_state
+
+        if decision.action == BuildDecisionAction.ABORT:
+            return "abort", current_state
+
+        return "quit", current_state
+
+
+def execute_build_with_retry(
     repo_root: Path,
     run_id: str,
     run_branch: str,
@@ -591,71 +947,133 @@ def execute_build_and_merge(
     worktree: SliceWorktree,
     slice_index: int,
     total_slices: int,
+    allow_auto_retry: bool,
+    increment_first_attempt: bool,
+    initial_failure_summary: str | None,
     on_event: Callable[[str], None] | None,
-) -> tuple[SliceExecutionRecord | None, AgentContractError | GitOperationError | None]:
+) -> SliceState:
     slice_id = slice_state.slice_id
     required_artifacts = build_required_artifact_paths(slice_id)
-    building_state = replace(
-        slice_state,
-        status=SliceStatus.BUILDING,
-        error_code=None,
-        error_message=None,
-    )
-    save_slice_checkpoint(repo_root, run_id, building_state)
+    current_state = slice_state
+    current_worktree = worktree
+    current_failure_summary = initial_failure_summary
+    should_increment = increment_first_attempt
 
-    try:
+    while True:
+        if should_increment:
+            attempt_number = current_state.build_attempts + 1
+        else:
+            attempt_number = current_state.build_attempts
+
+        building_state = bind_worktree_to_slice(current_state, current_worktree, SliceStatus.BUILDING)
+        building_state = replace(building_state, build_attempts=attempt_number)
+        save_slice_checkpoint(repo_root, run_id, building_state)
+
         build_invocation = AgentInvocation(
             phase=AgentPhase.BUILD,
             slice_id=slice_id,
-            worktree_path=worktree.worktree_path,
+            worktree_path=current_worktree.worktree_path,
             run_branch=run_branch,
             repo_root=repo_root,
+            failure_summary=current_failure_summary,
         )
-        run_headless_agent(agent_cmd, build_invocation)
-        verify_build_artifacts(worktree.worktree_path, slice_id)
-        merged_commit = commit_and_merge_slice(
-            repo_root,
-            run_branch,
-            worktree,
-            required_artifacts,
-        )
-    except (AgentContractError, GitOperationError) as error:
-        emit_event(
-            on_event,
-            f"[{slice_index}/{total_slices}] {slice_id}: build -> failed",
-        )
-        failed_state = replace(
+
+        try:
+            run_headless_agent(agent_cmd, build_invocation)
+            verify_build_artifacts(current_worktree.worktree_path, slice_id)
+        except AgentContractError as error:
+            cleanup_slice_worktree(repo_root, current_worktree)
+            formatted_error = format_slice_error(error.code, error.message)
+            if allow_auto_retry and attempt_number < MAX_AUTO_BUILD_ATTEMPTS:
+                emit_event(
+                    on_event,
+                    f"[{slice_index}/{total_slices}] {slice_id}: "
+                    f"build -> failed (attempt {attempt_number}: {formatted_error}) — "
+                    "retrying once with failure summary...",
+                )
+                pending_retry_state = replace(
+                    building_state,
+                    worktree_path=None,
+                    slice_branch=None,
+                    base_commit=None,
+                    error_code=error.code,
+                    error_message=error.message,
+                )
+                save_slice_checkpoint(repo_root, run_id, pending_retry_state)
+                current_worktree = recreate_clean_worktree(
+                    repo_root,
+                    run_id,
+                    run_branch,
+                    pending_retry_state,
+                )
+                restore_design_snapshot_if_present(current_worktree.worktree_path, pending_retry_state)
+                current_state = pending_retry_state
+                current_failure_summary = formatted_error
+                should_increment = True
+                continue
+
+            emit_event(
+                on_event,
+                f"[{slice_index}/{total_slices}] {slice_id}: "
+                f"build -> failed (attempt {attempt_number}: {formatted_error})",
+            )
+            failed_state = replace(
+                building_state,
+                status=SliceStatus.FAILED,
+                worktree_path=None,
+                slice_branch=None,
+                base_commit=None,
+                error_code=error.code,
+                error_message=error.message,
+            )
+            save_slice_checkpoint(repo_root, run_id, failed_state)
+            return failed_state
+
+        try:
+            merged_commit = commit_and_merge_slice(
+                repo_root,
+                run_branch,
+                current_worktree,
+                required_artifacts,
+            )
+        except GitOperationError as error:
+            formatted_error = format_slice_error(error.code, error.message)
+            emit_event(
+                on_event,
+                f"[{slice_index}/{total_slices}] {slice_id}: "
+                f"build -> failed (attempt {attempt_number}: {formatted_error})",
+            )
+            failed_state = replace(
+                building_state,
+                status=SliceStatus.FAILED,
+                worktree_path=None,
+                slice_branch=None,
+                base_commit=None,
+                error_code=error.code,
+                error_message=error.message,
+            )
+            save_slice_checkpoint(repo_root, run_id, failed_state)
+            return failed_state
+        finally:
+            cleanup_slice_worktree(repo_root, current_worktree)
+
+        completed_state = replace(
             building_state,
-            status=SliceStatus.FAILED,
+            status=SliceStatus.COMPLETED,
             worktree_path=None,
             slice_branch=None,
             base_commit=None,
-            error_code=error.code,
-            error_message=error.message,
+            merged_commit=merged_commit,
+            error_code=None,
+            error_message=None,
         )
-        save_slice_checkpoint(repo_root, run_id, failed_state)
-        return None, error
-    finally:
-        cleanup_slice_worktree(repo_root, worktree)
-
-    completed_state = replace(
-        building_state,
-        status=SliceStatus.COMPLETED,
-        worktree_path=None,
-        slice_branch=None,
-        base_commit=None,
-        merged_commit=merged_commit,
-        error_code=None,
-        error_message=None,
-    )
-    save_slice_checkpoint(repo_root, run_id, completed_state)
-    emit_event(
-        on_event,
-        f"[{slice_index}/{total_slices}] {slice_id}: "
-        f"design -> approved | build -> ok | merged into {run_branch}",
-    )
-    record = SliceExecutionRecord(slice_id=slice_id, merged_commit=merged_commit)
-    return record, None
+        save_slice_checkpoint(repo_root, run_id, completed_state)
+        emit_event(
+            on_event,
+            f"[{slice_index}/{total_slices}] {slice_id}: "
+            f"design -> approved | build -> ok (attempt {attempt_number}) | merged into {run_branch}",
+        )
+        return completed_state
 
 
 def verify_run_branch_exists(repo_root: Path, run_branch: str) -> None:
@@ -687,6 +1105,21 @@ def collect_queued_planned_slices(scope: RunScope) -> tuple[PlannedSlice, ...]:
         if is_queued:
             queued.append(planned_slice)
     return tuple(queued)
+
+
+def collect_remaining_non_terminal_slices(
+    current_slice_id: str,
+    ordered_slice_ids: list[str],
+    slice_map: dict[str, SliceState],
+) -> tuple[SliceState, ...]:
+    remaining: list[SliceState] = []
+    for slice_id in ordered_slice_ids:
+        if slice_id == current_slice_id:
+            continue
+        slice_state = slice_map[slice_id]
+        if slice_state.status not in TERMINAL_SLICE_STATUSES:
+            remaining.append(slice_state)
+    return tuple(remaining)
 
 
 def count_completed_slices(slices: tuple[SliceState, ...]) -> int:
@@ -762,6 +1195,11 @@ def recreate_clean_worktree(
         old_path = None
     prune_stale_worktree_state(repo_root, old_path, slice_state.slice_branch)
     return create_slice_worktree(repo_root, run_id, run_branch, slice_state.slice_id)
+
+
+def restore_design_snapshot_if_present(worktree_path: Path, slice_state: SliceState) -> None:
+    if slice_state.design_snapshot is not None and slice_state.design_snapshot.strip() != "":
+        write_design_snapshot(worktree_path, slice_state.slice_id, slice_state.design_snapshot)
 
 
 def read_design_file_text(worktree_path: Path, slice_id: str) -> str:
