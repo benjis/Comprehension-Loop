@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_slice": "loop-04-build-retry-and-failure-isolation",
+  "active_slice": "loop-05-parallel-dispatch-and-blast-radius",
   "slices": {
     "loop-01-scope-gate": {
       "slice_id": "loop-01-scope-gate",
@@ -143,6 +143,45 @@
         },
         "verified_at": "2026-12-28T22:05:21.523Z",
         "completed_at": "2026-12-28T22:20:56.025Z"
+      }
+    },
+    "loop-05-parallel-dispatch-and-blast-radius": {
+      "slice_id": "loop-05-parallel-dispatch-and-blast-radius",
+      "title": "05: 并发调度、Blast Radius 串行降级与日志隔离",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-05-parallel-dispatch-and-blast-radius/design.md",
+        "sha256": "4845f3d8b9e0a254f476796dfa6c5aa7977d2e1f06363e5e865399a25561de01",
+        "revision": 1,
+        "approved_at": "2026-12-28T22:33:55.978Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "315aa0f1cdfbdfaeb98c19af600d763014fc11f4",
+        "branch": "main",
+        "source_commit": "1783da06cadf4a94f130aa16de93861851921a15",
+        "changed_files": [
+          "src/cw_loop/agent.py",
+          "src/cw_loop/blast_radius.py",
+          "src/cw_loop/checkpoint.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/git_ops.py",
+          "src/cw_loop/runner.py",
+          "tests/test_blast_radius.py",
+          "tests/test_checkpoint.py",
+          "tests/test_cli.py",
+          "tests/test_runner.py"
+        ],
+        "build_design_path": ".cw/slices/loop-05-parallel-dispatch-and-blast-radius/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 10,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T22:49:38.791Z",
+        "completed_at": "2026-12-28T22:51:48.416Z"
       }
     }
   }

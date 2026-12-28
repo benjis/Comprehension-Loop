@@ -1,0 +1,1098 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-05-parallel-dispatch-and-blast-radius",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Dispatch multiple dependency-ready Slices with disjoint Blast Radius in isolated worktrees to complete Rolling Design, build, and merge into Run Branch in parallel."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Detect Blast Radius file overlap across approved Slices in the same batch and automatically downgrade overlapping Slices to serial build and early merge into Run Branch."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Persist raw headless Coding Agent stdout/stderr for each Slice into isolated per-Slice log files while keeping the main terminal concise and free of raw subprocess noise."
+    },
+    {
+      "id": "R4",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Wait for all concurrent workers in the active batch/wave to fully settle before presenting pending Design or Build Interrupts sequentially in deterministic order."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Collect all dependency-satisfied PENDING Slices (and crashed DESIGNING Slices) each loop iteration and run Rolling Design in parallel across isolated worktrees up to MAX_PARALLEL_WORKERS."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Wait until every worker thread in the current design batch or build wave finishes before prompting pending Interrupts sequentially by order_index, guaranteeing zero background output during interaction."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Parse declared Blast Radius from each approved Slice's design.md (paths before description separator, ignoring .cw/state.json and .cw/slices/<slice_id>/) and greedily partition into conflict-free build waves by order_index, downgrading overlapping or unparseable Slices to serial waves with explicit terminal notice."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Recreate clean worktrees from latest Run Branch HEAD (restoring design_snapshot) before downgraded subsequent waves build; merge concurrent wave commits inside isolated worktrees with deterministic JSON merge when only .cw/state.json conflicts, never touching main branch or main working tree."
+    },
+    {
+      "id": "D5",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Append raw stdout/stderr of every headless agent invocation (design, build, retries) to the Slice's dedicated log file without leaking subprocess output to the main terminal."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When one Slice in a parallel design batch fails and another succeeds, wait for the whole batch to settle then prompt Design Interrupts by order_index so the failed Slice shows its error and log path while the healthy Slice proceeds normally."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When A and B overlap on Blast Radius while C is disjoint, greedy wave partitioning schedules A and C in wave 1 (parallel) and downgrades B to wave 2 (serial after A merges)."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When an approved design.md lacks a Blast Radius section or yields no valid paths, conservatively treat its boundary as unknown (conflicting with all others) and downgrade it to a solo serial wave."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When A succeeds and B fails in the same parallel build wave, wait for the wave to settle, keep A merged, and prompt Build Failure Interrupt for B; defer continues A's unblocked downstream while quit/abort immediately short-circuits remaining waves and abort cleans up all active worktrees across remaining waves."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "On quit during batch Design Interrupts, persist approved Slices as DESIGN_APPROVED and remaining ones as AWAITING_DESIGN_APPROVAL with worktrees intact so resume completes approval and enters Blast Radius partitioning; on abort, clean up every active worktree in the batch and exit 2."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Cap concurrency via internal constant MAX_PARALLEL_WORKERS = 4 without adding speculative --max-workers CLI flags."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Synchronize at batch boundaries (all parallel designs settle before sequential approval, then wave partitioning) to prevent background terminal noise and enable batch-wide Blast Radius comparison."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Downgraded wave-2+ Slices reuse their already-approved design.md on top of the updated Run Branch instead of re-running Rolling Design and triggering a second human design review."
+    },
+    {
+      "id": "T4",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Use Python stdlib ThreadPoolExecutor and threading.Lock to preserve zero runtime dependencies in pyproject.toml while serializing main-repo Git metadata mutations and event output."
+    },
+    {
+      "id": "T5",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Store per-Slice logs under <git-common-dir>/cw-loop/logs/<run_id>/<slice_id>.log and add log_path column to slice_states via idempotent ALTER TABLE migration for zero working-tree pollution and loop-07 visibility."
+    },
+    {
+      "id": "T6",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Deterministically merge slices.<slice_id> in .cw/state.json inside git_ops.py when parallel builds conflict only on .cw/state.json during Run Branch merge, while aborting and escalating any real code conflict as MERGE_FAILED."
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#parse_blast_radius"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#partition_build_waves"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#find_overlapping_paths",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#find_overlapping_paths"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#extract_blast_radius_section_lines",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#extract_blast_radius_section_lines"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#extract_candidate_path_tokens",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#extract_candidate_path_tokens"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#normalize_blast_radius_path",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#normalize_blast_radius_path"
+    },
+    {
+      "id": "src/cw_loop/blast_radius.py#is_valid_tracked_path",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/blast_radius.py#is_valid_tracked_path"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#resolve_slice_log_path",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#resolve_slice_log_path"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#open_checkpoint_connection",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#open_checkpoint_connection"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#ensure_slice_states_columns"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#create_run_checkpoint",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#create_run_checkpoint"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#save_slice_checkpoint"
+    },
+    {
+      "id": "src/cw_loop/agent.py#append_agent_log_entry",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#append_agent_log_entry"
+    },
+    {
+      "id": "src/cw_loop/agent.py#run_headless_agent",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#run_headless_agent"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#commit_and_merge_slice"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#resolve_state_json_conflict",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#resolve_state_json_conflict"
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#abort_active_merge",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/git_ops.py#abort_active_merge"
+    },
+    {
+      "id": "src/cw_loop/runner.py#run_loop",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#run_loop"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_run_state",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_run_state"
+    },
+    {
+      "id": "src/cw_loop/runner.py#select_ready_design_batch",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#select_ready_design_batch"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_design_batch",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_design_batch"
+    },
+    {
+      "id": "src/cw_loop/runner.py#prepare_and_design_slice",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#prepare_and_design_slice"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_scheduled_build_waves",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_scheduled_build_waves"
+    },
+    {
+      "id": "src/cw_loop/runner.py#prepare_build_item",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#prepare_build_item"
+    },
+    {
+      "id": "src/cw_loop/runner.py#run_build_wave_workers",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#run_build_wave_workers"
+    },
+    {
+      "id": "src/cw_loop/runner.py#cleanup_all_active_worktrees",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#cleanup_all_active_worktrees"
+    },
+    {
+      "id": "src/cw_loop/runner.py#emit_blast_radius_conflict_notices",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#emit_blast_radius_conflict_notices"
+    },
+    {
+      "id": "src/cw_loop/runner.py#emit_event_locked",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#emit_event_locked"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_build_with_retry",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_build_with_retry"
+    },
+    {
+      "id": "src/cw_loop/runner.py#handle_design_interrupt_loop",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#handle_design_interrupt_loop"
+    },
+    {
+      "id": "src/cw_loop/runner.py#handle_build_interrupt_loop",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#handle_build_interrupt_loop"
+    },
+    {
+      "id": "src/cw_loop/runner.py#read_design_markdown_for_slice",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#read_design_markdown_for_slice"
+    },
+    {
+      "id": "src/cw_loop/runner.py#resolve_effective_log_path",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#resolve_effective_log_path"
+    },
+    {
+      "id": "src/cw_loop/cli.py#main",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#main"
+    },
+    {
+      "id": "src/cw_loop/cli.py#prompt_design_decision",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#prompt_design_decision"
+    },
+    {
+      "id": "src/cw_loop/cli.py#prompt_build_decision",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#prompt_build_decision"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_parse_blast_radius_returns_none_when_missing_or_empty",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_parse_blast_radius_returns_none_when_missing_or_empty"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_parse_blast_radius_filters_slices_prefix_without_slice_id",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_parse_blast_radius_filters_slices_prefix_without_slice_id"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_partition_build_waves_greedy_and_overlap_detection",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_partition_build_waves_greedy_and_overlap_detection"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_partition_build_waves_detects_directory_containment",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_partition_build_waves_detects_directory_containment"
+    },
+    {
+      "id": "tests/test_blast_radius.py#test_partition_build_waves_treats_unknown_blast_radius_as_solo_wave",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_blast_radius.py#test_partition_build_waves_treats_unknown_blast_radius_as_solo_wave"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column"
+    },
+    {
+      "id": "tests/test_runner.py#test_agent_log_file_appends_stdout_stderr_and_oserror",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_agent_log_file_appends_stdout_stderr_and_oserror"
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_resume_multiple_design_approved_and_building_slices",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_resume_multiple_design_approved_and_building_slices"
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice"
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock"
+    }
+  ],
+  "edges": [
+    {
+      "from": "R1",
+      "to": "D1",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "D4",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "EC2",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R1",
+      "to": "T1",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R1",
+      "to": "T4",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R1",
+      "to": "T6",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "D3",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "D4",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC2",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC3",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R2",
+      "to": "T3",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R3",
+      "to": "D5",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R3",
+      "to": "T5",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R4",
+      "to": "D2",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC1",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC4",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC5",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "T2",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#run_loop",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#execute_run_state",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#select_ready_design_batch",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#execute_design_batch",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/runner.py#prepare_and_design_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/cli.py#main",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#execute_run_state",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#execute_design_batch",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#run_build_wave_workers",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#handle_design_interrupt_loop",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/runner.py#handle_build_interrupt_loop",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#find_overlapping_paths",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#extract_blast_radius_section_lines",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#extract_candidate_path_tokens",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#normalize_blast_radius_path",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/blast_radius.py#is_valid_tracked_path",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/runner.py#execute_scheduled_build_waves",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/runner.py#emit_blast_radius_conflict_notices",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/runner.py#read_design_markdown_for_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/runner.py#prepare_build_item",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/runner.py#execute_build_with_retry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/git_ops.py#resolve_state_json_conflict",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/git_ops.py#abort_active_merge",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/agent.py#append_agent_log_entry",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/agent.py#run_headless_agent",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/checkpoint.py#resolve_slice_log_path",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/runner.py#resolve_effective_log_path",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/runner.py#emit_event_locked",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/cli.py#prompt_design_decision",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/cli.py#prompt_build_decision",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/runner.py#execute_design_batch",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/runner.py#handle_design_interrupt_loop",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/blast_radius.py#find_overlapping_paths",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/runner.py#execute_scheduled_build_waves",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/runner.py#cleanup_all_active_worktrees",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/runner.py#execute_run_state",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/runner.py#cleanup_all_active_worktrees",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "R2",
+      "to": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_detects_directory_containment",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D4",
+      "to": "tests/test_runner.py#test_runner_resume_multiple_design_approved_and_building_slices",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D5",
+      "to": "tests/test_runner.py#test_agent_log_file_appends_stdout_stderr_and_oserror",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_greedy_and_overlap_detection",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_returns_none_when_missing_or_empty",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_filters_slices_prefix_without_slice_id",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_treats_unknown_blast_radius_as_solo_wave",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "relation": "verified_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_returns_none_when_missing_or_empty",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#parse_blast_radius",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_filters_slices_prefix_without_slice_id",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_greedy_and_overlap_detection",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_detects_directory_containment",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#partition_build_waves",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_treats_unknown_blast_radius_as_solo_wave",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#find_overlapping_paths",
+      "to": "tests/test_blast_radius.py#test_partition_build_waves_detects_directory_containment",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#extract_blast_radius_section_lines",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#extract_candidate_path_tokens",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#normalize_blast_radius_path",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_chinese_and_english_sections_with_description_separators",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/blast_radius.py#is_valid_tracked_path",
+      "to": "tests/test_blast_radius.py#test_parse_blast_radius_filters_slices_prefix_without_slice_id",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#resolve_slice_log_path",
+      "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#open_checkpoint_connection",
+      "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#create_run_checkpoint",
+      "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/agent.py#append_agent_log_entry",
+      "to": "tests/test_runner.py#test_agent_log_file_appends_stdout_stderr_and_oserror",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/agent.py#run_headless_agent",
+      "to": "tests/test_runner.py#test_agent_log_file_appends_stdout_stderr_and_oserror",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/git_ops.py#merge_advanced_run_branch_into_worktree",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/git_ops.py#resolve_state_json_conflict",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/git_ops.py#abort_active_merge",
+      "to": "tests/test_runner.py#test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#run_loop",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#execute_run_state",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#select_ready_design_batch",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#execute_design_batch",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#prepare_and_design_slice",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#execute_scheduled_build_waves",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#prepare_build_item",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#run_build_wave_workers",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#cleanup_all_active_worktrees",
+      "to": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#cleanup_all_active_worktrees",
+      "to": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#emit_blast_radius_conflict_notices",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#emit_event_locked",
+      "to": "tests/test_runner.py#test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#execute_build_with_retry",
+      "to": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#handle_design_interrupt_loop",
+      "to": "tests/test_runner.py#test_runner_parallel_design_failure_and_batch_quit_abort_resume",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#handle_build_interrupt_loop",
+      "to": "tests/test_runner.py#test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#read_design_markdown_for_slice",
+      "to": "tests/test_runner.py#test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/runner.py#resolve_effective_log_path",
+      "to": "tests/test_runner.py#test_runner_resume_multiple_design_approved_and_building_slices",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "R1",
+      "to": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_cli_parallel_dispatch_log_isolation_and_overlap_notice",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/checkpoint.py#open_checkpoint_connection",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/checkpoint.py#create_run_checkpoint",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "relation": "implemented_by"
+    }
+  ]
+}
