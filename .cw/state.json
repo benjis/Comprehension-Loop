@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "active_slice": "loop-01-scope-gate",
+  "slices": {
+    "loop-01-scope-gate": {
+      "slice_id": "loop-01-scope-gate",
+      "title": "01: 启动前范围预览与依赖校验",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-01-scope-gate/design.md",
+        "sha256": "a7d3b8934e20801650262d7f55120e5f874c7c7f5bd784b6ad3be264d3b47a54",
+        "revision": 1,
+        "approved_at": "2026-12-28T12:01:41.384Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "fc4c4640a2aa6d76bbe4ffc324dd5ea049dc9283",
+        "branch": "main",
+        "source_commit": "079da6eae0469c4dd64a864f276754e0ab3d8057",
+        "changed_files": [
+          "pyproject.toml",
+          "src/cw_loop/__init__.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/scope.py",
+          "tests/test_cli.py",
+          "tests/test_scope.py"
+        ],
+        "build_design_path": ".cw/slices/loop-01-scope-gate/build-design.md",
+        "test_commands": [
+          "PYTHONPATH=src uv run --no-project --with pytest --python 3.12 python -m pytest tests/ -v"
+        ],
+        "coverage": {
+          "tested": 10,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T12:06:42.261Z",
+        "completed_at": "2026-12-28T12:13:03.534Z"
+      }
+    }
+  }
+}

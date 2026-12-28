@@ -1,0 +1,744 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-01-scope-gate",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Read-only topological preview of all slices and blocking dependencies with zero repo mutations or agent calls (US #1)."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Pre-flight validation of Git repo root, full worktree cleanliness (including .cw/), non-empty slices, acyclic DAG, and no dangling references (US #2)."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Auto-skip completed slices without blocking downstream and visibly flag slices with build-design.md as suspected completed (US #3)."
+    },
+    {
+      "id": "R4",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Allow skipping specific slices via CLI or interactive confirmation, excluding skipped slices from execution and supporting cancel (US #3)."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Strict read-only execution: no Git branch/commit/file writes and no Coding Agent calls during preview, validation, or confirmation."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Pre-flight health and DAG gate: normalize --repo to Git root, require clean worktree including .cw/, non-empty slices, acyclic and resolved Blocked by."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Deterministic topological order and unified status detection: case-insensitive completed/done across slice.md and state.json; build-design.md without completion flags suspected completed."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Skip isolation and exit codes: skipped slices never enter queued list; exit 0 for success/empty queue, 1 for error, 2 for user cancel or non-TTY EOF."
+    },
+    {
+      "id": "D5",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "English-only CLI output across tables, statuses, warnings, summaries, prompts, cancellations, and error messages."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Uncommitted or untracked files under .cw/ trigger DIRTY_WORKTREE (exit 1) so Slice 02 worktrees match the previewed snapshot."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Manually skipping an incomplete upstream slice keeps downstream slices queued and emits an explicit English warning."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Uncompleted slice with local build-design.md stays queued by default and is labeled [suspected completed]."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When all slices are completed or skipped, print preview with zero queued slices and exit 0 without prompting."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Unknown --skip ID fails immediately with exit 1; unknown ID in interactive prompt warns in English and stays in loop."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Parse only CW-native .cw/slices/<slice-id>/slice.md fields and .cw/state.json statuses."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Use Python 3.11+ standard library only in Slice 01; defer LangGraph dependency to Slice 02."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Establish cw-loop plan / cw-loop run CLI contract, exit codes (0/1/2), and English-only terminal output."
+    },
+    {
+      "id": "src/cw_loop/scope.py#build_run_scope",
+      "type": "code",
+      "summary": "Orchestrates read-only Git validation, slice loading, DAG checks, topological sort, classification, and skip warnings.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#build_run_scope"
+    },
+    {
+      "id": "src/cw_loop/scope.py#apply_user_skips",
+      "type": "code",
+      "summary": "Applies additional manual skips to an existing RunScope and recomputes warnings without re-reading disk.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#apply_user_skips"
+    },
+    {
+      "id": "src/cw_loop/scope.py#resolve_git_repository_root",
+      "type": "code",
+      "summary": "Validates target directory is inside a Git repo and normalizes path via rev-parse --show-toplevel.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#resolve_git_repository_root"
+    },
+    {
+      "id": "src/cw_loop/scope.py#ensure_clean_worktree",
+      "type": "code",
+      "summary": "Checks full worktree cleanliness (including .cw/) using porcelain=v1 -z.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#ensure_clean_worktree"
+    },
+    {
+      "id": "src/cw_loop/scope.py#load_state_statuses",
+      "type": "code",
+      "summary": "Parses and schema-validates .cw/state.json slice statuses.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#load_state_statuses"
+    },
+    {
+      "id": "src/cw_loop/scope.py#load_slice_nodes",
+      "type": "code",
+      "summary": "Scans all .cw/slices/*/slice.md directories and collects metadata plus build-design.md presence.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#load_slice_nodes"
+    },
+    {
+      "id": "src/cw_loop/scope.py#sort_slices_topologically",
+      "type": "code",
+      "summary": "Runs lexicographically stable Kahn topological sort and reports cycles via DFS.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#sort_slices_topologically"
+    },
+    {
+      "id": "src/cw_loop/scope.py#classify_slice",
+      "type": "code",
+      "summary": "Classifies each slice as completed_skip, user_skip, suspected_completed, or pending.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#classify_slice"
+    },
+    {
+      "id": "src/cw_loop/scope.py#compute_skip_warnings",
+      "type": "code",
+      "summary": "Emits English warnings when queued slices depend on manually skipped upstream slices.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#compute_skip_warnings"
+    },
+    {
+      "id": "src/cw_loop/scope.py#validate_skip_ids",
+      "type": "code",
+      "summary": "Rejects unknown slice IDs in skip lists with UNKNOWN_SKIP_ID.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/scope.py#validate_skip_ids"
+    },
+    {
+      "id": "src/cw_loop/cli.py#main",
+      "type": "code",
+      "summary": "CLI entrypoint for plan/run subcommands handling validation errors, preview, --yes, empty queue, and exit codes.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#main"
+    },
+    {
+      "id": "src/cw_loop/cli.py#format_scope_preview",
+      "type": "code",
+      "summary": "Renders English-only RunScope table, warnings, and summary.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#format_scope_preview"
+    },
+    {
+      "id": "src/cw_loop/cli.py#run_interactive_confirmation",
+      "type": "code",
+      "summary": "Runs English interactive y/s/n confirmation loop handling EOF and cancellation with exit code 2.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#run_interactive_confirmation"
+    },
+    {
+      "id": "src/cw_loop/cli.py#handle_interactive_skip",
+      "type": "code",
+      "summary": "Applies interactive skip command and prints warning without exiting on unknown slice ID.",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#handle_interactive_skip"
+    },
+    {
+      "id": "pyproject.toml",
+      "type": "code",
+      "summary": "Package metadata declaring Python >=3.11, zero runtime dependencies, and cw-loop console script.",
+      "kind": "symbol",
+      "anchor": "pyproject.toml#project"
+    },
+    {
+      "id": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies cw-loop plan outputs English preview with auto-skip, user-skip, suspected completed, and warning without altering Git state.",
+      "anchor": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git"
+    },
+    {
+      "id": "tests/test_cli.py#test_plan_command_returns_exit_1_for_dirty_repo_and_cycle",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies cw-loop plan exits 1 with DIRTY_WORKTREE and DEPENDENCY_CYCLE errors in English.",
+      "anchor": "tests/test_cli.py#test_plan_command_returns_exit_1_for_dirty_repo_and_cycle"
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_interactive_skip_and_confirm",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies interactive unknown skip warning, valid skip, and final confirmation with exit 0.",
+      "anchor": "tests/test_cli.py#test_run_command_interactive_skip_and_confirm"
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies user cancel and non-TTY EOF return exit code 2 with English messages.",
+      "anchor": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2"
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies empty queue exits 0 without prompting and --yes confirms queued slices.",
+      "anchor": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0"
+    },
+    {
+      "id": "tests/test_cli.py#test_format_scope_preview_renders_all_sections",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies preview formatting contains header, [pending] label, and English-only text.",
+      "anchor": "tests/test_cli.py#test_format_scope_preview_renders_all_sections"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_orders_topologically_and_normalizes_subdirectory",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies deterministic topological order and subdirectory-to-root normalization.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_orders_topologically_and_normalizes_subdirectory"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_includes_non_kebab_case_directories_with_slice_md",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies non-kebab-case slice directories containing slice.md are parsed.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_includes_non_kebab_case_directories_with_slice_md"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_non_git_directory",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies non-Git directory raises NOT_A_GIT_REPO.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_non_git_directory"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_dirty_business_file",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies uncommitted business file raises DIRTY_WORKTREE.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_dirty_business_file"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_dirty_cw_file",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies untracked file under .cw/ raises DIRTY_WORKTREE.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_dirty_cw_file"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_empty_slices",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies missing or empty .cw/slices/ raises EMPTY_SLICES.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_empty_slices"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_missing_blocked_by_field",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies slice.md without Blocked by raises INVALID_SLICE_FORMAT.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_missing_blocked_by_field"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_missing_dependency",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies dangling Blocked by reference raises MISSING_DEPENDENCY.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_missing_dependency"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_rejects_dependency_cycle_and_self_cycle",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies circular dependency raises DEPENDENCY_CYCLE with cycle IDs.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_rejects_dependency_cycle_and_self_cycle"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_classifies_completed_suspected_and_user_skips",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies case-insensitive completed/done across slice.md and state.json, suspected completed, and user skip.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_classifies_completed_suspected_and_user_skips"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_handles_invalid_state_json_and_schema",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies corrupt JSON and invalid status type in state.json raise INVALID_STATE_FILE.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_handles_invalid_state_json_and_schema"
+    },
+    {
+      "id": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies apply_user_skips emits downstream warning and raises UNKNOWN_SKIP_ID for unknown ID.",
+      "anchor": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips"
+    }
+  ],
+  "edges": [
+    {
+      "from": "R1",
+      "to": "D1",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "D3",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "D5",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R1",
+      "to": "T1",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R1",
+      "to": "T2",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R1",
+      "to": "T3",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "R2",
+      "to": "D2",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "D5",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R2",
+      "to": "EC1",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R3",
+      "to": "D3",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R3",
+      "to": "EC3",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R3",
+      "to": "EC4",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "D4",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R4",
+      "to": "D5",
+      "relation": "realized_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC2",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC4",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "EC5",
+      "relation": "bounded_by"
+    },
+    {
+      "from": "R4",
+      "to": "T3",
+      "relation": "constrained_by"
+    },
+    {
+      "from": "D1",
+      "to": "src/cw_loop/scope.py#build_run_scope",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/scope.py#resolve_git_repository_root",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/scope.py#ensure_clean_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/scope.py#load_slice_nodes",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D2",
+      "to": "src/cw_loop/scope.py#sort_slices_topologically",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/scope.py#sort_slices_topologically",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/scope.py#classify_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D3",
+      "to": "src/cw_loop/scope.py#load_state_statuses",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/scope.py#apply_user_skips",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/cli.py#main",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D4",
+      "to": "src/cw_loop/cli.py#run_interactive_confirmation",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/cli.py#format_scope_preview",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "D5",
+      "to": "src/cw_loop/cli.py#run_interactive_confirmation",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC1",
+      "to": "src/cw_loop/scope.py#ensure_clean_worktree",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC2",
+      "to": "src/cw_loop/scope.py#compute_skip_warnings",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC3",
+      "to": "src/cw_loop/scope.py#classify_slice",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC4",
+      "to": "src/cw_loop/cli.py#main",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/scope.py#validate_skip_ids",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "EC5",
+      "to": "src/cw_loop/cli.py#handle_interactive_skip",
+      "relation": "implemented_by"
+    },
+    {
+      "from": "R1",
+      "to": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R2",
+      "to": "tests/test_cli.py#test_plan_command_returns_exit_1_for_dirty_repo_and_cycle",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_orders_topologically_and_normalizes_subdirectory",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_non_git_directory",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dirty_business_file",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_empty_slices",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_missing_blocked_by_field",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_missing_dependency",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dependency_cycle_and_self_cycle",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_handles_invalid_state_json_and_schema",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D2",
+      "to": "tests/test_scope.py#test_build_run_scope_includes_non_kebab_case_directories_with_slice_md",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D3",
+      "to": "tests/test_scope.py#test_build_run_scope_classifies_completed_suspected_and_user_skips",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_run_command_interactive_skip_and_confirm",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R2",
+      "to": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R4",
+      "to": "tests/test_cli.py#test_plan_command_outputs_english_preview_without_touching_git",
+      "relation": "verified_by"
+    },
+    {
+      "from": "D5",
+      "to": "tests/test_cli.py#test_format_scope_preview_renders_all_sections",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC1",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dirty_cw_file",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC2",
+      "to": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC3",
+      "to": "tests/test_scope.py#test_build_run_scope_classifies_completed_suspected_and_user_skips",
+      "relation": "verified_by"
+    },
+    {
+      "from": "R3",
+      "to": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "relation": "verified_by"
+    },
+    {
+      "from": "EC5",
+      "to": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "relation": "verified_by"
+    },
+    {
+      "from": "src/cw_loop/cli.py#format_scope_preview",
+      "to": "tests/test_cli.py#test_format_scope_preview_renders_all_sections",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#resolve_git_repository_root",
+      "to": "tests/test_scope.py#test_build_run_scope_orders_topologically_and_normalizes_subdirectory",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#sort_slices_topologically",
+      "to": "tests/test_scope.py#test_build_run_scope_orders_topologically_and_normalizes_subdirectory",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#load_slice_nodes",
+      "to": "tests/test_scope.py#test_build_run_scope_includes_non_kebab_case_directories_with_slice_md",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#resolve_git_repository_root",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_non_git_directory",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#ensure_clean_worktree",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dirty_business_file",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#ensure_clean_worktree",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dirty_cw_file",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#load_slice_nodes",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_empty_slices",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#load_slice_nodes",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_missing_blocked_by_field",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#build_run_scope",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_missing_dependency",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#sort_slices_topologically",
+      "to": "tests/test_scope.py#test_build_run_scope_rejects_dependency_cycle_and_self_cycle",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#classify_slice",
+      "to": "tests/test_scope.py#test_build_run_scope_classifies_completed_suspected_and_user_skips",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#load_state_statuses",
+      "to": "tests/test_scope.py#test_build_run_scope_handles_invalid_state_json_and_schema",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#apply_user_skips",
+      "to": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#compute_skip_warnings",
+      "to": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "src/cw_loop/scope.py#validate_skip_ids",
+      "to": "tests/test_scope.py#test_build_run_scope_warns_when_skipping_incomplete_upstream_and_apply_user_skips",
+      "relation": "exercised_by"
+    },
+    {
+      "from": "EC4",
+      "to": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "relation": "verified_by"
+    }
+  ]
+}
