@@ -426,10 +426,10 @@ elif phase == "build":
     )
     agent_cmd = f"{sys.executable} {agent_script}"
 
-    # Run 1: approve slice-a -> fails twice -> invalid input -> defer (d) -> approve slice-c -> paused with failed/blocked summary.
+    # Run 1: parallel design batch designs slice-a and slice-c -> approve both -> slice-a fails twice -> invalid input -> defer (d) -> slice-c builds & merges -> paused.
     first_result = run_cli(
         ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
-        stdin_text="a\nbad\nd\na\n",
+        stdin_text="a\na\nbad\nd\n",
     )
     assert first_result.returncode == 0
     assert "retrying once with failure summary" in first_result.stdout
@@ -490,3 +490,57 @@ else:
     assert "--- Build Failure Interrupt: slice-a ---" in abort_result.stdout
     assert "Run aborted on cw-loop/run-" in abort_result.stdout
     assert_english_only(abort_result.stdout)
+
+
+def test_cli_parallel_dispatch_log_isolation_and_overlap_notice(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root)
+
+    agent_script = tmp_path / "cli_parallel.py"
+    agent_script.write_text(
+        """
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+sys.stdout.write(f"NOISY_AGENT_OUTPUT_{slice_id}\\n")
+if phase == "design":
+    (slice_dir / "design.md").write_text(
+        f"# Design {slice_id}\\n\\n### Blast Radius\\n- `src/shared.py` — edits shared\\n",
+        encoding="utf-8",
+    )
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {slice_id}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({"schemaVersion": 1, "slice": slice_id}), encoding="utf-8")
+    (worktree / f"{slice_id.replace('-', '_')}.py").write_text("OK = 1\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"slices": {}}
+    state.setdefault("slices", {})[slice_id] = {"status": "completed"}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    agent_cmd = f"{sys.executable} {agent_script}"
+
+    result = run_cli(
+        ["run", "--repo", str(repo_root), "--yes", "--agent-cmd", agent_cmd],
+        stdin_text="a\na\n",
+    )
+    assert result.returncode == 0
+    assert_english_only(result.stdout)
+    assert "Dispatching parallel design batch (2 slices): slice-a, slice-b" in result.stdout
+    assert "Blast Radius overlap detected: slice-a <-> slice-b (src/shared.py)" in result.stdout
+    assert "NOISY_AGENT_OUTPUT_" not in result.stdout
+    log_matches = re.findall(r"Log file:\s*(.+)", result.stdout)
+    assert len(log_matches) == 2
+    for raw_log_path in log_matches:
+        log_file = Path(raw_log_path.strip())
+        assert log_file.is_file()
+        assert "NOISY_AGENT_OUTPUT_" in log_file.read_text(encoding="utf-8")

@@ -45,7 +45,7 @@ from cw_loop.runner import (
     DesignDecisionAction,
     DesignInterruptContext,
     resume_run,
-    run_serial_loop,
+    run_loop,
 )
 from cw_loop.scope import PlannedSlice, SliceClassification, build_run_scope
 
@@ -506,7 +506,7 @@ elif phase == "build":
         return DesignDecision(action=DesignDecisionAction.APPROVE)
 
     scope = build_run_scope(repo_root)
-    result = run_serial_loop(
+    result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=handler,
@@ -554,7 +554,7 @@ def test_runner_design_interrupt_revise_retry_and_manual_edit_revalidation(tmp_p
         return DesignDecision(action=DesignDecisionAction.APPROVE)
 
     scope = build_run_scope(repo_root)
-    result = run_serial_loop(
+    result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=handler,
@@ -591,7 +591,7 @@ def test_runner_design_interrupt_skip_warns_dependents_and_abort_exits(tmp_path:
         return DesignDecision(action=DesignDecisionAction.APPROVE)
 
     scope = build_run_scope(repo_root)
-    skip_result = run_serial_loop(
+    skip_result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=skip_first_handler,
@@ -609,7 +609,7 @@ def test_runner_design_interrupt_skip_warns_dependents_and_abort_exits(tmp_path:
             return DesignDecision(action=DesignDecisionAction.APPROVE)
         return DesignDecision(action=DesignDecisionAction.ABORT)
 
-    abort_result = run_serial_loop(
+    abort_result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=abort_second_handler,
@@ -668,7 +668,7 @@ elif phase == "build":
         return DesignDecision(action=DesignDecisionAction.APPROVE)
 
     scope = build_run_scope(repo_root)
-    result = run_serial_loop(
+    result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=handler,
@@ -700,7 +700,7 @@ def test_runner_quit_and_resume_with_worktree_self_healing(tmp_path: Path) -> No
         return DesignDecision(action=DesignDecisionAction.QUIT)
 
     scope = build_run_scope(repo_root)
-    first_result = run_serial_loop(
+    first_result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=quit_on_second,
@@ -989,7 +989,7 @@ elif phase == "build":
 
     events: list[str] = []
     scope = build_run_scope(repo_root)
-    result = run_serial_loop(
+    result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=approve_all,
@@ -1087,7 +1087,7 @@ elif phase == "build":
         return BuildDecision(action=BuildDecisionAction.DEFER)
 
     scope = build_run_scope(repo_root)
-    paused_result = run_serial_loop(
+    paused_result = run_loop(
         scope,
         agent_cmd,
         on_design_interrupt=approve_all,
@@ -1184,7 +1184,7 @@ elif phase == "build":
 
     scope = build_run_scope(repo_root)
     skip_events: list[str] = []
-    skip_result = run_serial_loop(
+    skip_result = run_loop(
         scope,
         always_fail_cmd,
         on_design_interrupt=approve_all,
@@ -1196,7 +1196,7 @@ elif phase == "build":
     assert [r.slice_id for r in skip_result.completed_slices] == ["slice-b"]
     assert any("slice-b" in msg and "slice-a" in msg for msg in skip_events)
 
-    abort_result = run_serial_loop(
+    abort_result = run_loop(
         scope,
         always_fail_cmd,
         on_design_interrupt=approve_all,
@@ -1204,7 +1204,7 @@ elif phase == "build":
     )
     assert abort_result.status == RunStatus.ABORTED
 
-    quit_result = run_serial_loop(
+    quit_result = run_loop(
         scope,
         always_fail_cmd,
         on_design_interrupt=approve_all,
@@ -1328,7 +1328,7 @@ elif phase == "build":
         return BuildDecision(action=BuildDecisionAction.QUIT)
 
     scope = build_run_scope(repo_root)
-    result = run_serial_loop(scope, agent_cmd, approve_all, capture_merge_interrupt)
+    result = run_loop(scope, agent_cmd, approve_all, capture_merge_interrupt)
     assert result.status == RunStatus.PAUSED
     assert len(seen_merge_interrupts) == 1
     assert seen_merge_interrupts[0].build_attempts == 1
@@ -1341,5 +1341,563 @@ elif phase == "build":
 
     monkeypatch.setattr(runner_module, "create_slice_worktree", fail_worktree)
     with pytest.raises(GitOperationError) as wt_err:
-        run_serial_loop(scope, agent_cmd, approve_all, capture_merge_interrupt)
+        run_loop(scope, agent_cmd, approve_all, capture_merge_interrupt)
     assert wt_err.value.code == "WORKTREE_CREATE_FAILED"
+
+
+def test_agent_log_file_appends_stdout_stderr_and_oserror(tmp_path: Path) -> None:
+    worktree_dir = tmp_path / "wt"
+    worktree_dir.mkdir()
+    log_file = tmp_path / "logs" / "run-1" / "slice-a.log"
+    agent_cmd = write_stub_agent(
+        tmp_path / "noisy.py",
+        "import sys; sys.stdout.write('hello-out\\n'); sys.stderr.write('hello-err\\n')\n",
+    )
+    invocation = AgentInvocation(
+        phase=AgentPhase.DESIGN,
+        slice_id="slice-a",
+        worktree_path=worktree_dir,
+        run_branch="cw-loop/run-1",
+        repo_root=tmp_path,
+        log_path=log_file,
+    )
+    run_headless_agent(agent_cmd, invocation)
+    with pytest.raises(AgentContractError):
+        run_headless_agent("/nonexistent/cw-loop-missing-binary", invocation)
+
+    content = log_file.read_text(encoding="utf-8")
+    assert "phase=design slice=slice-a" in content
+    assert "hello-out" in content
+    assert "hello-err" in content
+    assert "exit_code=0" in content
+    assert "exit_code=OSError" in content
+
+
+def test_git_ops_concurrent_merge_resolves_state_json_and_aborts_code_conflict(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    (repo_root / "shared.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (repo_root / ".cw").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".cw" / "state.json").write_text(json.dumps({"schema_version": 1, "slices": {}}, indent=2) + "\n", encoding="utf-8")
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    write_slice(repo_root, "slice-c")
+    commit_all(repo_root, "init")
+
+    run_id = "20261229-100000-merge1"
+    run_branch = create_run_branch(repo_root, run_id)
+    wt_a = create_slice_worktree(repo_root, run_id, run_branch, "slice-a")
+    wt_b = create_slice_worktree(repo_root, run_id, run_branch, "slice-b")
+    wt_c = create_slice_worktree(repo_root, run_id, run_branch, "slice-c")
+    try:
+        # Both A and B update .cw/state.json and disjoint code files -> deterministic state.json merge succeeds.
+        write_valid_cw_artifacts(wt_a.worktree_path, "slice-a")
+        (wt_a.worktree_path / "a.py").write_text("A = 1\n", encoding="utf-8")
+        (wt_a.worktree_path / "shared.py").write_text("VALUE = 1\n", encoding="utf-8")
+        merged_a = commit_and_merge_slice(
+            repo_root,
+            run_branch,
+            wt_a,
+            (
+                ".cw/slices/slice-a/design.md",
+                ".cw/slices/slice-a/build-design.md",
+                ".cw/slices/slice-a/trace.json",
+                ".cw/state.json",
+            ),
+        )
+
+        write_valid_cw_artifacts(wt_b.worktree_path, "slice-b")
+        (wt_b.worktree_path / "b.py").write_text("B = 2\n", encoding="utf-8")
+        merged_b = commit_and_merge_slice(
+            repo_root,
+            run_branch,
+            wt_b,
+            (
+                ".cw/slices/slice-b/design.md",
+                ".cw/slices/slice-b/build-design.md",
+                ".cw/slices/slice-b/trace.json",
+                ".cw/state.json",
+            ),
+        )
+        assert merged_b != merged_a
+        merged_state_text = read_git_file(repo_root, merged_b, ".cw/state.json")
+        merged_state = json.loads(merged_state_text)
+        assert merged_state["slices"]["slice-a"]["status"] == "completed"
+        assert merged_state["slices"]["slice-b"]["status"] == "completed"
+
+        # C modifies shared.py concurrently with A -> real code conflict aborts cleanly and raises MERGE_FAILED.
+        write_valid_cw_artifacts(wt_c.worktree_path, "slice-c")
+        (wt_c.worktree_path / "shared.py").write_text("VALUE = 999\n", encoding="utf-8")
+        with pytest.raises(GitOperationError) as conflict_err:
+            commit_and_merge_slice(
+                repo_root,
+                run_branch,
+                wt_c,
+                (
+                    ".cw/slices/slice-c/design.md",
+                    ".cw/slices/slice-c/build-design.md",
+                    ".cw/slices/slice-c/trace.json",
+                    ".cw/state.json",
+                ),
+            )
+        assert conflict_err.value.code == "MERGE_FAILED"
+        assert read_git_ref(repo_root, f"refs/heads/{run_branch}") == merged_b
+        merge_head = wt_c.worktree_path / ".git"
+        assert merge_head.exists()
+    finally:
+        cleanup_slice_worktree(repo_root, wt_a)
+        cleanup_slice_worktree(repo_root, wt_b)
+        cleanup_slice_worktree(repo_root, wt_c)
+
+
+def test_runner_parallel_design_and_disjoint_build_overlap_with_isolated_logs(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    main_head_before = commit_all(repo_root, "init")
+
+    barrier_dir = tmp_path / "barriers"
+    barrier_dir.mkdir()
+    agent_cmd = write_stub_agent(
+        tmp_path / "parallel_stub.py",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+barrier_dir = Path({str(barrier_dir)!r})
+
+sys.stdout.write(f"RAW_STDOUT_{{phase}}_{{slice_id}}\\n")
+sys.stderr.write(f"RAW_STDERR_{{phase}}_{{slice_id}}\\n")
+
+marker = barrier_dir / f"{{phase}}_{{slice_id}}.ready"
+marker.write_text("ready", encoding="utf-8")
+other_id = "slice-b" if slice_id == "slice-a" else "slice-a"
+other_marker = barrier_dir / f"{{phase}}_{{other_id}}.ready"
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and not other_marker.exists():
+    time.sleep(0.02)
+assert other_marker.exists(), f"{{phase}} did not overlap for {{slice_id}}"
+
+if phase == "design":
+    target = "src/a.py" if slice_id == "slice-a" else "src/b.py"
+    (slice_dir / "design.md").write_text(
+        f"# Design {{slice_id}}\\n\\n## Architecture & Data\\n\\n### Blast Radius\\n\\n- Added\\n  - `{{target}}` — isolated\\n",
+        encoding="utf-8",
+    )
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    src_dir = worktree / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    name = "a.py" if slice_id == "slice-a" else "b.py"
+    (src_dir / name).write_text(f"SLICE = '{{slice_id}}'\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+""",
+    )
+
+    events: list[str] = []
+    interrupt_log_paths: dict[str, Path] = {}
+    interrupt_order: list[str] = []
+
+    def design_handler(ctx: DesignInterruptContext) -> DesignDecision:
+        interrupt_order.append(ctx.slice_id)
+        assert ctx.log_path is not None
+        interrupt_log_paths[ctx.slice_id] = ctx.log_path
+        # Both designs must already have settled before the first Interrupt runs.
+        assert (barrier_dir / "design_slice-a.ready").exists()
+        assert (barrier_dir / "design_slice-b.ready").exists()
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    scope = build_run_scope(repo_root)
+    result = run_loop(
+        scope,
+        agent_cmd,
+        on_design_interrupt=design_handler,
+        on_build_interrupt=fail_on_build_interrupt,
+        on_event=events.append,
+    )
+
+    assert result.status == RunStatus.COMPLETED
+    assert interrupt_order == ["slice-a", "slice-b"]
+    assert [r.slice_id for r in result.completed_slices] == ["slice-a", "slice-b"]
+    assert read_git_ref(repo_root, "refs/heads/main") == main_head_before
+    assert any("Dispatching parallel design batch (2 slices)" in msg for msg in events)
+    assert any("Dispatching parallel build wave (2 slices)" in msg for msg in events)
+    assert not any("RAW_STDOUT_" in msg or "RAW_STDERR_" in msg for msg in events)
+
+    log_a = interrupt_log_paths["slice-a"].read_text(encoding="utf-8")
+    log_b = interrupt_log_paths["slice-b"].read_text(encoding="utf-8")
+    assert "RAW_STDOUT_design_slice-a" in log_a and "RAW_STDOUT_build_slice-a" in log_a
+    assert "slice-b" not in log_a
+    assert "RAW_STDOUT_design_slice-b" in log_b and "RAW_STDOUT_build_slice-b" in log_b
+    assert "slice-a" not in log_b
+
+    final_head = read_git_ref(repo_root, f"refs/heads/{result.run_branch}")
+    final_state = json.loads(read_git_file(repo_root, final_head, ".cw/state.json"))
+    assert final_state["slices"]["slice-a"]["status"] == "completed"
+    assert final_state["slices"]["slice-b"]["status"] == "completed"
+
+
+def test_runner_blast_radius_overlap_and_unknown_downgrade_to_serial_waves(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    write_slice(repo_root, "slice-c")
+    write_slice(repo_root, "slice-d")
+    commit_all(repo_root, "init")
+
+    calls_log = tmp_path / "wave_calls.jsonl"
+    agent_cmd = write_stub_agent(
+        tmp_path / "wave_stub.py",
+        f"""
+import json, os
+from pathlib import Path
+
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+calls_log = Path({str(calls_log)!r})
+with calls_log.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{
+        "phase": phase,
+        "slice_id": slice_id,
+        "has_shared_a": (worktree / "src" / "a_done.txt").is_file(),
+    }}) + "\\n")
+
+if phase == "design":
+    if slice_id == "slice-a":
+        br = "- 🟡 **Modified**\\n  - `src/shared.py` — edits `shared_fn`\\n"
+    elif slice_id == "slice-b":
+        br = "- 🟡 **Modified**\\n  - `src/shared.py` — edits `shared_fn`\\n"
+    elif slice_id == "slice-c":
+        br = "- 🟢 **Added**\\n  - `src/c_only.py` — isolated\\n"
+    else:
+        br = ""
+    if br != "":
+        content = f"# Design {{slice_id}}\\n\\n### Blast Radius\\n\\n{{br}}"
+    else:
+        content = f"# Design {{slice_id}}\\n\\nNo blast radius declared.\\n"
+    (slice_dir / "design.md").write_text(content, encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text(f"# Build {{slice_id}}\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text(json.dumps({{"schemaVersion": 1, "slice": slice_id}}), encoding="utf-8")
+    src_dir = worktree / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    if slice_id == "slice-a":
+        (src_dir / "a_done.txt").write_text("from-a\\n", encoding="utf-8")
+    (src_dir / f"{{slice_id.replace('-', '_')}}.py").write_text("OK = 1\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {{"schema_version": 1, "slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+""",
+    )
+
+    events: list[str] = []
+    scope = build_run_scope(repo_root)
+    result = run_loop(
+        scope,
+        agent_cmd,
+        on_design_interrupt=approve_all,
+        on_build_interrupt=fail_on_build_interrupt,
+        on_event=events.append,
+    )
+
+    assert result.status == RunStatus.COMPLETED
+    assert [r.slice_id for r in result.completed_slices] == ["slice-a", "slice-b", "slice-c", "slice-d"]
+    assert any("Blast Radius overlap detected: slice-a <-> slice-b (src/shared.py)" in msg for msg in events)
+    assert any("Blast Radius unknown" in msg and "slice-d" in msg for msg in events)
+    assert any("Dispatching parallel build wave (2 slices): slice-a, slice-c" in msg for msg in events)
+
+    all_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    # Each slice is designed exactly once (downgraded wave-2 slice-b reuses approved design.md).
+    design_slices = [c["slice_id"] for c in all_calls if c["phase"] == "design"]
+    assert sorted(design_slices) == ["slice-a", "slice-b", "slice-c", "slice-d"]
+    assert len(design_slices) == 4
+    # slice-b built in wave 2 on top of slice-a's merged Run Branch!
+    b_build = [c for c in all_calls if c["phase"] == "build" and c["slice_id"] == "slice-b"][0]
+    assert b_build["has_shared_a"] is True
+
+
+def test_runner_parallel_design_failure_and_batch_quit_abort_resume(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    calls_log = tmp_path / "batch_design.jsonl"
+    agent_cmd = write_stub_agent(
+        tmp_path / "batch_design_stub.py",
+        f"""
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+with Path({str(calls_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"phase": phase, "slice_id": slice_id}}) + "\\n")
+if phase == "design":
+    if slice_id == "slice-a" and not (Path({str(tmp_path)!r}) / "fix_a").exists():
+        sys.stderr.write("design crash")
+        sys.exit(1)
+    (slice_dir / "design.md").write_text(f"# Design {{slice_id}}\\n\\n### Blast Radius\\n- `src/{{slice_id}}.py`\\n", encoding="utf-8")
+elif phase == "build":
+    (slice_dir / "build-design.md").write_text("# Build\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text("{{}}", encoding="utf-8")
+    (worktree / f"{{slice_id}}.py").write_text("OK = 1\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{"slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+    )
+
+    # 1. Partial design failure: slice-a fails, slice-b succeeds; approve slice-a after fixing, quit on slice-b.
+    seen_design_interrupts: list[tuple[str, str | None]] = []
+
+    def quit_on_b(ctx: DesignInterruptContext) -> DesignDecision:
+        seen_design_interrupts.append((ctx.slice_id, ctx.last_error))
+        if ctx.slice_id == "slice-a" and ctx.last_error is not None:
+            (tmp_path / "fix_a").write_text("ok", encoding="utf-8")
+            return DesignDecision(action=DesignDecisionAction.RETRY)
+        if ctx.slice_id == "slice-a":
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+        return DesignDecision(action=DesignDecisionAction.QUIT)
+
+    scope = build_run_scope(repo_root)
+    paused = run_loop(scope, agent_cmd, quit_on_b, fail_on_build_interrupt)
+    assert paused.status == RunStatus.PAUSED
+    assert paused.paused_slice_id == "slice-b"
+    assert seen_design_interrupts[0][0] == "slice-a"
+    assert seen_design_interrupts[0][1] is not None
+    assert seen_design_interrupts[1][0] == "slice-a"
+    assert seen_design_interrupts[1][1] is None
+    assert seen_design_interrupts[2][0] == "slice-b"
+
+    # Resume approves only slice-b and builds both without re-designing either.
+    calls_log.write_text("", encoding="utf-8")
+    resumed_seen: list[str] = []
+
+    def approve_remaining(ctx: DesignInterruptContext) -> DesignDecision:
+        resumed_seen.append(ctx.slice_id)
+        return DesignDecision(action=DesignDecisionAction.APPROVE)
+
+    resumed = resume_run(repo_root, approve_remaining, fail_on_build_interrupt, run_id=paused.run_id)
+    assert resumed.status == RunStatus.COMPLETED
+    assert resumed_seen == ["slice-b"]
+    resumed_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert not any(c["phase"] == "design" for c in resumed_calls)
+
+    # 2. Abort during batch Design Interrupt cleans up ALL active worktrees (including approved slice-a).
+    def abort_on_b(ctx: DesignInterruptContext) -> DesignDecision:
+        if ctx.slice_id == "slice-a":
+            return DesignDecision(action=DesignDecisionAction.APPROVE)
+        return DesignDecision(action=DesignDecisionAction.ABORT)
+
+    aborted = run_loop(scope, agent_cmd, abort_on_b, fail_on_build_interrupt)
+    assert aborted.status == RunStatus.ABORTED
+    worktree_list = subprocess.check_output(
+        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+        text=True,
+    )
+    assert worktree_list.count("worktree ") == 1
+
+
+def test_runner_parallel_build_wave_partial_failure_defer_and_abort_cleanup(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    write_slice(repo_root, "slice-c", blocked_by="slice-a")
+    write_slice(repo_root, "slice-d")
+    commit_all(repo_root, "init")
+
+    agent_cmd = write_stub_agent(
+        tmp_path / "wave_fail_stub.py",
+        """
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+if phase == "design":
+    if slice_id in {"slice-a", "slice-b"}:
+        br = f"- `src/{slice_id}.py`\\n"
+    elif slice_id == "slice-d":
+        br = "- `src/slice-a.py`\\n"
+    else:
+        br = "- `src/slice-c.py`\\n"
+    (slice_dir / "design.md").write_text(f"# Design {slice_id}\\n\\n### Blast Radius\\n{br}", encoding="utf-8")
+elif phase == "build":
+    if slice_id == "slice-b":
+        sys.stderr.write("b build failed")
+        sys.exit(2)
+    (slice_dir / "build-design.md").write_text("# Build\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text("{}", encoding="utf-8")
+    (worktree / f"{slice_id}.py").write_text("OK = 1\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"slices": {}}
+    state.setdefault("slices", {})[slice_id] = {"status": "completed"}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+    )
+
+    # Wave 1: (slice-a, slice-b) -> a succeeds, b fails; Wave 2: (slice-d,) overlaps slice-a.
+    # Choosing ABORT at slice-b's Build Failure Interrupt short-circuits wave 2 and cleans up slice-d's worktree!
+    scope = build_run_scope(repo_root)
+    aborted = run_loop(
+        scope,
+        agent_cmd,
+        on_design_interrupt=approve_all,
+        on_build_interrupt=lambda _ctx: BuildDecision(action=BuildDecisionAction.ABORT),
+    )
+    assert aborted.status == RunStatus.ABORTED
+    assert [r.slice_id for r in aborted.completed_slices] == ["slice-a"]
+    worktree_list = subprocess.check_output(
+        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+        text=True,
+    )
+    assert worktree_list.count("worktree ") == 1
+
+    # Choosing DEFER at slice-b lets wave 2 (slice-d) and unblocked slice-c finish cleanly, then pauses.
+    deferred = run_loop(
+        scope,
+        agent_cmd,
+        on_design_interrupt=approve_all,
+        on_build_interrupt=lambda _ctx: BuildDecision(action=BuildDecisionAction.DEFER),
+    )
+    assert deferred.status == RunStatus.PAUSED
+    assert [r.slice_id for r in deferred.completed_slices] == ["slice-a", "slice-c", "slice-d"]
+    assert deferred.failed_slices == ("slice-b",)
+
+
+def test_runner_resume_multiple_design_approved_and_building_slices(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    init_git_repo(repo_root)
+    write_slice(repo_root, "slice-a")
+    write_slice(repo_root, "slice-b")
+    commit_all(repo_root, "init")
+
+    calls_log = tmp_path / "multi_resume.jsonl"
+    agent_cmd = write_stub_agent(
+        tmp_path / "multi_resume_stub.py",
+        f"""
+import json, os, sys
+from pathlib import Path
+phase = os.environ["CW_LOOP_PHASE"]
+slice_id = os.environ["CW_LOOP_SLICE_ID"]
+worktree = Path(os.environ["CW_LOOP_WORKTREE"])
+slice_dir = worktree / ".cw" / "slices" / slice_id
+slice_dir.mkdir(parents=True, exist_ok=True)
+with Path({str(calls_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"phase": phase, "slice_id": slice_id, "failure_summary": os.environ.get("CW_LOOP_FAILURE_SUMMARY")}}) + "\\n")
+if phase == "build":
+    if slice_id == "slice-b":
+        sys.stderr.write("still broken")
+        sys.exit(1)
+    (slice_dir / "build-design.md").write_text("# Build\\n", encoding="utf-8")
+    (slice_dir / "trace.json").write_text("{{}}", encoding="utf-8")
+    (worktree / f"{{slice_id}}.py").write_text("OK = 1\\n", encoding="utf-8")
+    state_path = worktree / ".cw" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{"slices": {{}}}}
+    state.setdefault("slices", {{}})[slice_id] = {{"status": "completed"}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+    )
+
+    run_id = "20261229-101500-multi1"
+    run_branch = create_run_branch(repo_root, run_id)
+    base_sha = resolve_branch_commit(repo_root, run_branch)
+    queued = (
+        PlannedSlice(slice_id="slice-a", blocked_by=(), classification=SliceClassification.PENDING),
+        PlannedSlice(slice_id="slice-b", blocked_by=(), classification=SliceClassification.PENDING),
+    )
+    create_run_checkpoint(repo_root, run_id, run_branch, agent_cmd, queued)
+    save_slice_checkpoint(
+        repo_root,
+        run_id,
+        SliceState(
+            slice_id="slice-a",
+            order_index=0,
+            blocked_by=(),
+            status=SliceStatus.DESIGN_APPROVED,
+            design_attempts=1,
+            build_attempts=0,
+            worktree_path=None,
+            slice_branch=None,
+            base_commit=base_sha,
+            merged_commit=None,
+            design_snapshot="# Design A\n\n### Blast Radius\n- `src/a.py`\n",
+            last_feedback=None,
+            error_code=None,
+            error_message=None,
+        ),
+    )
+    save_slice_checkpoint(
+        repo_root,
+        run_id,
+        SliceState(
+            slice_id="slice-b",
+            order_index=1,
+            blocked_by=(),
+            status=SliceStatus.BUILDING,
+            design_attempts=1,
+            build_attempts=2,
+            worktree_path=None,
+            slice_branch=None,
+            base_commit=base_sha,
+            merged_commit=None,
+            design_snapshot="# Design B\n\n### Blast Radius\n- `src/b.py`\n",
+            last_feedback=None,
+            error_code="AGENT_EXECUTION_FAILED",
+            error_message="prior crash",
+        ),
+    )
+
+    seen_interrupts: list[BuildInterruptContext] = []
+
+    def capture(ctx: BuildInterruptContext) -> BuildDecision:
+        seen_interrupts.append(ctx)
+        return BuildDecision(action=BuildDecisionAction.QUIT)
+
+    resumed = resume_run(repo_root, approve_all, capture, run_id=run_id)
+    assert resumed.status == RunStatus.PAUSED
+    assert [r.slice_id for r in resumed.completed_slices] == ["slice-a"]
+    assert len(seen_interrupts) == 1
+    assert seen_interrupts[0].slice_id == "slice-b"
+    assert seen_interrupts[0].build_attempts == 2
+    assert seen_interrupts[0].log_path is not None
+
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert not any(c["phase"] == "design" for c in calls)
+    b_call = [c for c in calls if c["slice_id"] == "slice-b"][0]
+    assert b_call["failure_summary"] is not None and "prior crash" in b_call["failure_summary"]

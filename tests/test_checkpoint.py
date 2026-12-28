@@ -14,6 +14,7 @@ from cw_loop.checkpoint import (
     acquire_run_lock,
     create_run_checkpoint,
     load_run_checkpoint,
+    resolve_slice_log_path,
     save_run_status,
     save_slice_checkpoint,
 )
@@ -51,6 +52,9 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
     assert len(created.slices) == 2
     assert created.slices[0].status == SliceStatus.PENDING
     assert created.slices[0].build_attempts == 0
+    expected_log_path = resolve_slice_log_path(repo_root, created.run_id, "slice-01")
+    assert created.slices[0].log_path == str(expected_log_path)
+    assert expected_log_path.parent.parent.name == "logs"
     assert created.slices[1].blocked_by == ("slice-01",)
 
     common_dir = resolve_git_common_dir(repo_root)
@@ -78,6 +82,7 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
         last_feedback="add edge cases",
         error_code=None,
         error_message=None,
+        log_path=str(expected_log_path),
     )
     save_slice_checkpoint(repo_root, created.run_id, updated_slice)
     save_run_status(repo_root, created.run_id, RunStatus.PAUSED, agent_cmd="python3 stub2.py")
@@ -90,6 +95,7 @@ def test_checkpoint_create_load_update_and_git_clean(tmp_path: Path) -> None:
     assert reloaded.slices[0].build_attempts == 1
     assert reloaded.slices[0].design_snapshot == "# Design 01\n\nDetails.\n"
     assert reloaded.slices[0].last_feedback == "add edge cases"
+    assert reloaded.slices[0].log_path == str(expected_log_path)
 
 
 def test_checkpoint_load_latest_resumable_and_error_cases(tmp_path: Path) -> None:
@@ -225,6 +231,7 @@ def test_checkpoint_migrates_legacy_db_missing_build_attempts_column(tmp_path: P
     migrated = load_run_checkpoint(repo_root, "legacy-run")
     assert migrated.slices[0].slice_id == "slice-legacy"
     assert migrated.slices[0].build_attempts == 0
+    assert migrated.slices[0].log_path is None
 
     verify_conn = sqlite3.connect(str(db_path))
     try:
@@ -232,3 +239,4 @@ def test_checkpoint_migrates_legacy_db_missing_build_attempts_column(tmp_path: P
     finally:
         verify_conn.close()
     assert "build_attempts" in columns
+    assert "log_path" in columns

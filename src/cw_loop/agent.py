@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
@@ -36,6 +37,7 @@ class AgentInvocation:
     repo_root: Path
     feedback: str | None = None
     failure_summary: str | None = None
+    log_path: Path | None = None
 
 
 class AgentContractError(Exception):
@@ -93,10 +95,23 @@ def run_headless_agent(command_template: str, invocation: AgentInvocation) -> No
             check=False,
         )
     except OSError as error:
+        append_agent_log_entry(
+            invocation=invocation,
+            stdout_text="",
+            stderr_text=str(error),
+            exit_status="OSError",
+        )
         raise AgentContractError(
             "AGENT_EXECUTION_FAILED",
             f"Failed to start headless agent for slice '{invocation.slice_id}' ({invocation.phase.value}): {error}",
         ) from error
+
+    append_agent_log_entry(
+        invocation=invocation,
+        stdout_text=completed.stdout,
+        stderr_text=completed.stderr,
+        exit_status=str(completed.returncode),
+    )
 
     if completed.returncode != 0:
         failure_detail = format_agent_failure_detail(completed.stderr, completed.stdout)
@@ -111,6 +126,28 @@ def run_headless_agent(command_template: str, invocation: AgentInvocation) -> No
                 f"during {invocation.phase.value} with exit code {completed.returncode}{detail_text}."
             ),
         )
+
+
+def append_agent_log_entry(
+    invocation: AgentInvocation,
+    stdout_text: str,
+    stderr_text: str,
+    exit_status: str,
+) -> None:
+    if invocation.log_path is None:
+        return
+    invocation.log_path.parent.mkdir(parents=True, exist_ok=True)
+    timestamp_iso = datetime.now(timezone.utc).isoformat()
+    log_block = (
+        f"=== [{timestamp_iso}] phase={invocation.phase.value} slice={invocation.slice_id} ===\n"
+        f"--- stdout ---\n"
+        f"{stdout_text}\n"
+        f"--- stderr ---\n"
+        f"{stderr_text}\n"
+        f"--- exit_code={exit_status} ---\n"
+    )
+    with invocation.log_path.open("a", encoding="utf-8") as log_handle:
+        log_handle.write(log_block)
 
 
 def format_agent_failure_detail(stderr_text: str, stdout_text: str) -> str:

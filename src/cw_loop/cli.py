@@ -17,7 +17,7 @@ from cw_loop.runner import (
     DesignInterruptContext,
     RunResult,
     resume_run,
-    run_serial_loop,
+    run_loop,
 )
 from cw_loop.scope import (
     RunScope,
@@ -96,7 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK
 
     try:
-        result = run_serial_loop(
+        result = run_loop(
             confirmed_scope,
             agent_cmd,
             on_design_interrupt=prompt_design_decision,
@@ -179,6 +179,8 @@ def prompt_build_decision(context: BuildInterruptContext) -> BuildDecision:
 
     print("")
     print(f"--- Build Failure Interrupt: {context.slice_id} ---")
+    if context.log_path is not None:
+        print(f"Log file: {context.log_path}")
     print(f"Attempts: {context.build_attempts}")
     print(f"Failure summary: {context.failure_summary}")
     print(f"Blocked downstream slices: {blocked_text}")
@@ -214,6 +216,8 @@ def prompt_design_decision(context: DesignInterruptContext) -> DesignDecision:
     print("")
     print(f"--- Design Interrupt: {context.slice_id} ---")
     print(f"Design file: {context.design_file_path}")
+    if context.log_path is not None:
+        print(f"Log file: {context.log_path}")
     if context.last_error is not None:
         print(f"Last error: {context.last_error}")
     if context.design_summary != "":

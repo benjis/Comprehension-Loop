@@ -14,7 +14,10 @@ from cw_loop.git_ops import resolve_git_common_dir
 from cw_loop.scope import PlannedSlice
 
 CHECKPOINT_DIR_NAME = "cw-loop"
+CHECKPOINT_LOGS_DIR_NAME = "logs"
 CHECKPOINT_DB_FILE_NAME = "runs.sqlite3"
+SQLITE_CONNECT_TIMEOUT_SECONDS = 30.0
+SQLITE_BUSY_TIMEOUT_MS = 5000
 SCHEMA_VERSION = "1"
 
 
@@ -56,6 +59,7 @@ class SliceState:
     last_feedback: str | None
     error_code: str | None
     error_message: str | None
+    log_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,13 +132,14 @@ def create_run_checkpoint(
             initial_slice_states: list[SliceState] = []
             for order_index, planned_slice in enumerate(queued_slices):
                 blocked_by_json = json.dumps(list(planned_slice.blocked_by))
+                log_path_text = str(resolve_slice_log_path(repo_root, run_id, planned_slice.slice_id))
                 connection.execute(
                     """
                     INSERT INTO slice_states (
                         run_id, slice_id, order_index, blocked_by_json, status,
                         design_attempts, build_attempts, worktree_path, slice_branch, base_commit,
-                        merged_commit, design_snapshot, last_feedback, error_code, error_message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        merged_commit, design_snapshot, last_feedback, error_code, error_message, log_path
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -152,6 +157,7 @@ def create_run_checkpoint(
                         None,
                         None,
                         None,
+                        log_path_text,
                     ),
                 )
                 initial_slice_states.append(
@@ -170,6 +176,7 @@ def create_run_checkpoint(
                         last_feedback=None,
                         error_code=None,
                         error_message=None,
+                        log_path=log_path_text,
                     )
                 )
     finally:
@@ -248,7 +255,8 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                     design_snapshot = ?,
                     last_feedback = ?,
                     error_code = ?,
-                    error_message = ?
+                    error_message = ?,
+                    log_path = ?
                 WHERE run_id = ? AND slice_id = ?
                 """,
                 (
@@ -263,6 +271,7 @@ def save_slice_checkpoint(repo_root: Path, run_id: str, slice_state: SliceState)
                     slice_state.last_feedback,
                     slice_state.error_code,
                     slice_state.error_message,
+                    slice_state.log_path,
                     run_id,
                     slice_state.slice_id,
                 ),
@@ -302,8 +311,9 @@ def save_run_status(
 def open_checkpoint_connection(repo_root: Path) -> sqlite3.Connection:
     db_path = resolve_checkpoint_db_path(repo_root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(db_path))
+    connection = sqlite3.connect(str(db_path), timeout=SQLITE_CONNECT_TIMEOUT_SECONDS)
     connection.row_factory = sqlite3.Row
+    connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
     connection.execute("PRAGMA journal_mode=WAL;")
     connection.execute("PRAGMA foreign_keys=ON;")
     initialize_checkpoint_schema(connection)
@@ -355,6 +365,7 @@ def initialize_checkpoint_schema(connection: sqlite3.Connection) -> None:
                 last_feedback TEXT,
                 error_code TEXT,
                 error_message TEXT,
+                log_path TEXT,
                 PRIMARY KEY (run_id, slice_id)
             )
             """
@@ -371,6 +382,15 @@ def ensure_slice_states_columns(connection: sqlite3.Connection) -> None:
         connection.execute(
             "ALTER TABLE slice_states ADD COLUMN build_attempts INTEGER NOT NULL DEFAULT 0"
         )
+    if "log_path" not in existing_columns:
+        connection.execute(
+            "ALTER TABLE slice_states ADD COLUMN log_path TEXT"
+        )
+
+
+def resolve_slice_log_path(repo_root: Path, run_id: str, slice_id: str) -> Path:
+    common_dir = resolve_git_common_dir(repo_root)
+    return common_dir / CHECKPOINT_DIR_NAME / CHECKPOINT_LOGS_DIR_NAME / run_id / f"{slice_id}.log"
 
 
 def resolve_checkpoint_db_path(repo_root: Path) -> Path:
@@ -445,6 +465,7 @@ def fetch_slice_states(connection: sqlite3.Connection, run_id: str) -> tuple[Sli
             last_feedback=row["last_feedback"],
             error_code=row["error_code"],
             error_message=row["error_message"],
+            log_path=row["log_path"],
         )
         states.append(slice_state)
     return tuple(states)
