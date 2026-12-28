@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_slice": "loop-01-scope-gate",
+  "active_slice": "loop-02-serial-slice-runner",
   "slices": {
     "loop-01-scope-gate": {
       "slice_id": "loop-01-scope-gate",
@@ -35,6 +35,41 @@
         },
         "verified_at": "2026-12-28T12:06:42.261Z",
         "completed_at": "2026-12-28T12:13:03.534Z"
+      }
+    },
+    "loop-02-serial-slice-runner": {
+      "slice_id": "loop-02-serial-slice-runner",
+      "title": "02: 单 Slice 隔离执行与早合入闭环",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-02-serial-slice-runner/design.md",
+        "sha256": "f49aff5c6fd59eacd7c237b50f683c36bc1e0c47a041b7a7b4ba0aff1d7a8aee",
+        "revision": 1,
+        "approved_at": "2026-12-28T19:38:04.060Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "4d862263c5408778346a881fef5a889e74e00a2c",
+        "branch": "main",
+        "source_commit": "301931cbbebde4d14aecff8d1126472952ed9503",
+        "changed_files": [
+          "src/cw_loop/agent.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/git_ops.py",
+          "src/cw_loop/runner.py",
+          "tests/test_cli.py",
+          "tests/test_runner.py"
+        ],
+        "build_design_path": ".cw/slices/loop-02-serial-slice-runner/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 10,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T21:08:38.433Z",
+        "completed_at": "2026-12-28T21:22:58.631Z"
       }
     }
   }

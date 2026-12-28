@@ -1,0 +1,436 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-02-serial-slice-runner",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Create an isolated Run Branch on startup while keeping the main branch commit history and main worktree completely untouched (US #4)."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Execute queued slices serially in topological order; start Rolling Design only after all upstream dependencies are merged into Run Branch (or skipped/completed) using an isolated worktree anchored at latest Run Branch HEAD (US #5)."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Drive design and build through the engineer's configured local headless Coding Agent CLI, advancing solely on exit code 0 and deterministic CW artifact contracts without vendor SDKs or chat parsing (US #7, D3)."
+    },
+    {
+      "id": "R4",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Commit and early-merge each verified slice's code changes and CW artifacts into Run Branch, and clean up the temporary isolated worktree and slice branch (US #6, D4)."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Zero main-branch and main-worktree mutation: create Run Branch from HEAD without checkout, run each slice in an isolated git worktree, and fast-forward Run Branch via checkout-free update-ref."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Topological serial execution and Rolling Design baseline: launch each slice's isolated worktree from the latest Run Branch HEAD only after all upstream dependencies are satisfied."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Headless agent contract and deterministic artifact gates: invoke configured CLI for design and build via cwd, CW_LOOP_* env vars, and stdin prompt; require exit 0 plus non-empty design.md after design and full design.md, build-design.md, trace.json, and completed state.json after build."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Early-merge artifact closure and mandatory cleanup: force-stage the 4 required CW artifacts on commit, verify all 4 exist in the target commit tree before fast-forwarding Run Branch, and always remove the temp worktree and temp slice branch."
+    },
+    {
+      "id": "D5",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Fail-fast abort with preserved progress: stop immediately with exit code 1 on agent, artifact, or merge failure; keep previously merged slices on Run Branch and never merge failed partial work."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Support both agent-committed builds and uncommitted worktree edits by auto-staging and committing when dirty or merging directly when clean."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Reject slices whose branch has no new commits and no worktree delta relative to Run Branch with EMPTY_SLICE_COMMIT."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Never create a Run Branch or worktree when confirmation is cancelled/EOF or when zero slices remain queued (exit 0 without requiring --agent-cmd)."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "When the k-th slice fails, preserve Run Branch with the k-1 already-merged slices, clean up only the failed slice's temp worktree/branch, and report Run Branch name and merged count."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Support starting from a detached HEAD repository by branching Run Branch from current HEAD without mutating HEAD."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Keep Python 3.11+ zero third-party dependencies in loop-02 using a pure serial loop; defer LangGraph checkpointing and human Interrupt to loop-03."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Validate CW artifacts directly in Python via non-empty file and JSON structure checks without invoking host Node.js cw-design scripts."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Cross-tool CW artifact timing and schema contract: design phase requires non-empty design.md only (compatible with loop-03 pre-approval Interrupt); build phase requires design.md, build-design.md, JSON object trace.json, and completed/done status in .cw/state.json."
+    },
+    {
+      "id": "T4",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Auto-committing uncommitted changes relies on the target repo's .gitignore and local Git commit identity/signing/hook environment."
+    },
+    {
+      "id": "T5",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Headless agent invocation contract via --agent-cmd (fallback CW_LOOP_AGENT_CMD), shlex.split tokenization without shell=True, optional {phase}/{slice_id}/{worktree} placeholders, CW_LOOP_* env vars, and structured stdin prompt."
+    },
+    {
+      "id": "T6",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Run Branch naming cw-loop/run-<timestamp>-<hex>, isolated worktrees under <tempfile.gettempdir()>/cw-loop-worktrees/<run-id>/<slice-id> (outside .git/), and atomic checkout-free git update-ref fast-forward."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#create_run_branch",
+      "anchor": "src/cw_loop/git_ops.py#create_run_branch",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Creates an isolated Run Branch at current HEAD without checking it out or touching the main worktree."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#create_slice_worktree",
+      "anchor": "src/cw_loop/git_ops.py#create_slice_worktree",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Creates an isolated git worktree under the OS temp dir and a temporary slice branch anchored at latest Run Branch HEAD."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#stage_and_commit_if_needed",
+      "anchor": "src/cw_loop/git_ops.py#stage_and_commit_if_needed",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Stages uncommitted changes with git add -A, force-stages required CW artifacts with git add -f, and commits if staged delta exists."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#verify_artifacts_in_commit_tree",
+      "anchor": "src/cw_loop/git_ops.py#verify_artifacts_in_commit_tree",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Verifies all required CW artifact paths exist in the target slice commit tree via git cat-file -e."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#verify_fast_forward_ancestry",
+      "anchor": "src/cw_loop/git_ops.py#verify_fast_forward_ancestry",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Verifies the slice commit is a fast-forward descendant of the Run Branch base commit."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#update_run_branch_atomically",
+      "anchor": "src/cw_loop/git_ops.py#update_run_branch_atomically",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Atomically fast-forwards refs/heads/<run_branch> via checkout-free git update-ref compare-and-swap."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "anchor": "src/cw_loop/git_ops.py#commit_and_merge_slice",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Commits dirty worktree changes if needed, rejects empty deltas, verifies committed CW artifacts, and fast-forwards Run Branch."
+    },
+    {
+      "id": "src/cw_loop/git_ops.py#cleanup_slice_worktree",
+      "anchor": "src/cw_loop/git_ops.py#cleanup_slice_worktree",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Force-removes the temporary git worktree, deletes the temporary slice branch, and prunes empty run parent dir."
+    },
+    {
+      "id": "src/cw_loop/agent.py#resolve_agent_command",
+      "anchor": "src/cw_loop/agent.py#resolve_agent_command",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Resolves headless agent command from --agent-cmd or CW_LOOP_AGENT_CMD and validates syntax and allowed placeholders."
+    },
+    {
+      "id": "src/cw_loop/agent.py#run_headless_agent",
+      "anchor": "src/cw_loop/agent.py#run_headless_agent",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Executes the configured headless agent without shell=True in the slice worktree with CW_LOOP_* env vars and stdin prompt."
+    },
+    {
+      "id": "src/cw_loop/agent.py#verify_design_artifacts",
+      "anchor": "src/cw_loop/agent.py#verify_design_artifacts",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Verifies non-empty design.md exists after the design phase."
+    },
+    {
+      "id": "src/cw_loop/agent.py#verify_build_artifacts",
+      "anchor": "src/cw_loop/agent.py#verify_build_artifacts",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Verifies non-empty design.md and build-design.md, JSON object trace.json, and completed/done status in .cw/state.json."
+    },
+    {
+      "id": "src/cw_loop/agent.py#verify_slice_completed_in_state",
+      "anchor": "src/cw_loop/agent.py#verify_slice_completed_in_state",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Validates slices.<slice_id>.status in .cw/state.json is a string matching completed/done."
+    },
+    {
+      "id": "src/cw_loop/runner.py#run_serial_loop",
+      "anchor": "src/cw_loop/runner.py#run_serial_loop",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Creates Run Branch and runs queued slices serially in topological order with isolated worktrees, early merges, fail-fast abort, and finally cleanup."
+    },
+    {
+      "id": "src/cw_loop/runner.py#build_required_artifact_paths",
+      "anchor": "src/cw_loop/runner.py#build_required_artifact_paths",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Returns the 4 required relative CW artifact paths for a given slice ID."
+    },
+    {
+      "id": "src/cw_loop/cli.py#main",
+      "anchor": "src/cw_loop/cli.py#main",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Orchestrates cw-loop plan/run CLI checks, agent resolution, interactive confirmation, serial loop invocation, and English status/error output."
+    },
+    {
+      "id": "src/cw_loop/cli.py#build_argument_parser",
+      "anchor": "src/cw_loop/cli.py#build_argument_parser",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Defines plan and run CLI subcommands including --agent-cmd on run."
+    },
+    {
+      "id": "src/cw_loop/cli.py#run_interactive_confirmation",
+      "anchor": "src/cw_loop/cli.py#run_interactive_confirmation",
+      "type": "code",
+      "kind": "symbol",
+      "summary": "Prompts for confirm/skip/cancel and returns updated RunScope or None on cancellation/EOF."
+    },
+    {
+      "id": "tests/test_runner.py#test_resolve_agent_command_cli_env_and_validation",
+      "anchor": "tests/test_runner.py#test_resolve_agent_command_cli_env_and_validation",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies CLI flag/env resolution and MISSING_AGENT_CMD/INVALID_AGENT_CMD rejection for blank, bad quotes, and unknown placeholders."
+    },
+    {
+      "id": "tests/test_runner.py#test_run_headless_agent_passes_env_stdin_placeholders_and_handles_errors",
+      "anchor": "tests/test_runner.py#test_run_headless_agent_passes_env_stdin_placeholders_and_handles_errors",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies placeholder rendering, cwd, CW_LOOP_* env vars, stdin prompt, missing executable handling, and non-zero exit handling."
+    },
+    {
+      "id": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts",
+      "anchor": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies design and build CW artifact gates including whitespace-only files, invalid/non-object JSON, status check, and deleted design.md."
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw",
+      "anchor": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies worktree sits outside .git/, ignored CW artifacts are force-staged and committed, main branch stays untouched, and cleanup removes worktree and empty parent dir."
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts",
+      "anchor": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies EMPTY_SLICE_COMMIT and MISSING_COMMITTED_ARTIFACTS enforcement."
+    },
+    {
+      "id": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch",
+      "anchor": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch",
+      "type": "test",
+      "kind": "unit",
+      "summary": "Verifies clean agent pre-committed slices merge directly and externally moved Run Branch fails safely with MERGE_FAILED."
+    },
+    {
+      "id": "tests/test_runner.py#test_run_serial_loop_merges_in_topological_order_and_propagates_upstream",
+      "anchor": "tests/test_runner.py#test_run_serial_loop_merges_in_topological_order_and_propagates_upstream",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies topological serial execution, upstream code and CW artifact visibility in downstream design phase, and untouched main branch."
+    },
+    {
+      "id": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head",
+      "anchor": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies fail-fast abort keeps prior merged slices without merging failed partial work and supports detached HEAD repositories."
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_interactive_skip_and_confirm",
+      "anchor": "tests/test_cli.py#test_run_command_interactive_skip_and_confirm",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies interactive skip updates confirmed scope and executes only remaining queued slice with English output."
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2",
+      "anchor": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies cancel and EOF exit 2 without creating any Run Branch."
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "anchor": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies empty queue exits 0 without --agent-cmd and --yes runs using CW_LOOP_AGENT_CMD."
+    },
+    {
+      "id": "tests/test_cli.py#test_run_command_missing_agent_and_artifact_failure",
+      "anchor": "tests/test_cli.py#test_run_command_missing_agent_and_artifact_failure",
+      "type": "test",
+      "kind": "acceptance",
+      "summary": "Verifies missing agent command fails fast before Run Branch creation and design artifact failure aborts with exit 1 and English summary."
+    }
+  ],
+  "edges": [
+    { "from": "R1", "to": "D1", "relation": "realized_by" },
+    { "from": "R1", "to": "D5", "relation": "realized_by" },
+    { "from": "R1", "to": "EC3", "relation": "bounded_by" },
+    { "from": "R1", "to": "EC4", "relation": "bounded_by" },
+    { "from": "R1", "to": "EC5", "relation": "bounded_by" },
+    { "from": "R1", "to": "T6", "relation": "constrained_by" },
+    { "from": "R2", "to": "D2", "relation": "realized_by" },
+    { "from": "R2", "to": "T1", "relation": "constrained_by" },
+    { "from": "R2", "to": "T6", "relation": "constrained_by" },
+    { "from": "R3", "to": "D3", "relation": "realized_by" },
+    { "from": "R3", "to": "D5", "relation": "realized_by" },
+    { "from": "R3", "to": "EC3", "relation": "bounded_by" },
+    { "from": "R3", "to": "T2", "relation": "constrained_by" },
+    { "from": "R3", "to": "T3", "relation": "constrained_by" },
+    { "from": "R3", "to": "T5", "relation": "constrained_by" },
+    { "from": "R4", "to": "D4", "relation": "realized_by" },
+    { "from": "R4", "to": "D5", "relation": "realized_by" },
+    { "from": "R4", "to": "EC1", "relation": "bounded_by" },
+    { "from": "R4", "to": "EC2", "relation": "bounded_by" },
+    { "from": "R4", "to": "EC4", "relation": "bounded_by" },
+    { "from": "R4", "to": "T4", "relation": "constrained_by" },
+    { "from": "R4", "to": "T6", "relation": "constrained_by" },
+    { "from": "D1", "to": "src/cw_loop/git_ops.py#create_run_branch", "relation": "implemented_by" },
+    { "from": "D1", "to": "src/cw_loop/git_ops.py#create_slice_worktree", "relation": "implemented_by" },
+    { "from": "D1", "to": "src/cw_loop/git_ops.py#update_run_branch_atomically", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/runner.py#run_serial_loop", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/git_ops.py#create_slice_worktree", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/agent.py#resolve_agent_command", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/agent.py#run_headless_agent", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/agent.py#verify_design_artifacts", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/agent.py#verify_build_artifacts", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/agent.py#verify_slice_completed_in_state", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/git_ops.py#stage_and_commit_if_needed", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/git_ops.py#verify_artifacts_in_commit_tree", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/git_ops.py#verify_fast_forward_ancestry", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/git_ops.py#commit_and_merge_slice", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/git_ops.py#cleanup_slice_worktree", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#build_required_artifact_paths", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/runner.py#run_serial_loop", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/cli.py#main", "relation": "implemented_by" },
+    { "from": "EC1", "to": "src/cw_loop/git_ops.py#stage_and_commit_if_needed", "relation": "implemented_by" },
+    { "from": "EC2", "to": "src/cw_loop/git_ops.py#commit_and_merge_slice", "relation": "implemented_by" },
+    { "from": "EC3", "to": "src/cw_loop/cli.py#main", "relation": "implemented_by" },
+    { "from": "EC3", "to": "src/cw_loop/cli.py#run_interactive_confirmation", "relation": "implemented_by" },
+    { "from": "EC4", "to": "src/cw_loop/runner.py#run_serial_loop", "relation": "implemented_by" },
+    { "from": "EC4", "to": "src/cw_loop/cli.py#main", "relation": "implemented_by" },
+    { "from": "EC5", "to": "src/cw_loop/git_ops.py#create_run_branch", "relation": "implemented_by" },
+    { "from": "R1", "to": "tests/test_runner.py#test_run_serial_loop_merges_in_topological_order_and_propagates_upstream", "relation": "verified_by" },
+    { "from": "R1", "to": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head", "relation": "verified_by" },
+    { "from": "R2", "to": "tests/test_runner.py#test_run_serial_loop_merges_in_topological_order_and_propagates_upstream", "relation": "verified_by" },
+    { "from": "R3", "to": "tests/test_cli.py#test_run_command_missing_agent_and_artifact_failure", "relation": "verified_by" },
+    { "from": "R3", "to": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0", "relation": "verified_by" },
+    { "from": "R4", "to": "tests/test_runner.py#test_run_serial_loop_merges_in_topological_order_and_propagates_upstream", "relation": "verified_by" },
+    { "from": "R4", "to": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head", "relation": "verified_by" },
+    { "from": "EC1", "to": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch", "relation": "verified_by" },
+    { "from": "EC1", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "verified_by" },
+    { "from": "EC2", "to": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts", "relation": "verified_by" },
+    { "from": "EC3", "to": "tests/test_cli.py#test_run_command_cancel_and_eof_return_exit_2", "relation": "verified_by" },
+    { "from": "EC3", "to": "tests/test_cli.py#test_run_command_yes_and_empty_queue_return_exit_0", "relation": "verified_by" },
+    { "from": "EC4", "to": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head", "relation": "verified_by" },
+    { "from": "EC4", "to": "tests/test_cli.py#test_run_command_missing_agent_and_artifact_failure", "relation": "verified_by" },
+    { "from": "EC5", "to": "tests/test_runner.py#test_run_serial_loop_preserves_prior_merges_on_failure_and_supports_detached_head", "relation": "verified_by" },
+    { "from": "D1", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "verified_by" },
+    { "from": "D3", "to": "tests/test_runner.py#test_resolve_agent_command_cli_env_and_validation", "relation": "verified_by" },
+    { "from": "D3", "to": "tests/test_runner.py#test_run_headless_agent_passes_env_stdin_placeholders_and_handles_errors", "relation": "verified_by" },
+    { "from": "D3", "to": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts", "relation": "verified_by" },
+    { "from": "D4", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "verified_by" },
+    { "from": "D4", "to": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts", "relation": "verified_by" },
+    { "from": "src/cw_loop/git_ops.py#create_run_branch", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#create_slice_worktree", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#stage_and_commit_if_needed", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#stage_and_commit_if_needed", "to": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#verify_artifacts_in_commit_tree", "to": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#verify_fast_forward_ancestry", "to": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#update_run_branch_atomically", "to": "tests/test_runner.py#test_git_ops_supports_agent_pre_committed_slice_and_detects_moved_run_branch", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#commit_and_merge_slice", "to": "tests/test_runner.py#test_git_ops_rejects_empty_slice_commit_and_missing_committed_artifacts", "relation": "exercised_by" },
+    { "from": "src/cw_loop/git_ops.py#cleanup_slice_worktree", "to": "tests/test_runner.py#test_git_ops_worktree_outside_dot_git_and_force_stages_ignored_cw", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#resolve_agent_command", "to": "tests/test_runner.py#test_resolve_agent_command_cli_env_and_validation", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#run_headless_agent", "to": "tests/test_runner.py#test_run_headless_agent_passes_env_stdin_placeholders_and_handles_errors", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#verify_design_artifacts", "to": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#verify_build_artifacts", "to": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#verify_slice_completed_in_state", "to": "tests/test_runner.py#test_verify_design_and_build_artifacts_enforce_contracts", "relation": "exercised_by" }
+  ]
+}
