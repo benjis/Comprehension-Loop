@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_slice": "loop-02-serial-slice-runner",
+  "active_slice": "loop-04-build-retry-and-failure-isolation",
   "slices": {
     "loop-01-scope-gate": {
       "slice_id": "loop-01-scope-gate",
@@ -70,6 +70,79 @@
         },
         "verified_at": "2026-12-28T21:08:38.433Z",
         "completed_at": "2026-12-28T21:22:58.631Z"
+      }
+    },
+    "loop-03-design-interrupt-and-resume": {
+      "slice_id": "loop-03-design-interrupt-and-resume",
+      "title": "03: 设计审批 Interrupt 与跨会话断点恢复",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-03-design-interrupt-and-resume/design.md",
+        "sha256": "570dcfbc9bd582eb227f98884add2b5fd168c9c99660ea03541a4195ee0be0b4",
+        "revision": 1,
+        "approved_at": "2026-12-28T21:35:09.661Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "9ce8cb26ecb5272a18afe7be325c68450e8f7491",
+        "branch": "main",
+        "source_commit": "168ec74f2a05e3ef8f6e7083326d580c8b4ec69e",
+        "changed_files": [
+          "src/cw_loop/agent.py",
+          "src/cw_loop/checkpoint.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/git_ops.py",
+          "src/cw_loop/runner.py",
+          "tests/test_checkpoint.py",
+          "tests/test_cli.py",
+          "tests/test_runner.py"
+        ],
+        "build_design_path": ".cw/slices/loop-03-design-interrupt-and-resume/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 10,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T21:45:57.241Z",
+        "completed_at": "2026-12-28T21:46:40.925Z"
+      }
+    },
+    "loop-04-build-retry-and-failure-isolation": {
+      "slice_id": "loop-04-build-retry-and-failure-isolation",
+      "title": "04: 构建失败自动重试与单 Slice 故障隔离",
+      "status": "completed",
+      "design": {
+        "path": ".cw/slices/loop-04-build-retry-and-failure-isolation/design.md",
+        "sha256": "be0d54fe6539eba1589476aec5aa77f86f01de4652c84647fa76b916a66a22c4",
+        "revision": 1,
+        "approved_at": "2026-12-28T21:54:18.499Z",
+        "human_response": "Approved"
+      },
+      "build": {
+        "base_commit": "168ec74f2a05e3ef8f6e7083326d580c8b4ec69e",
+        "branch": "main",
+        "source_commit": "944c147a35182179949f0339792ff028976e4c8f",
+        "changed_files": [
+          "src/cw_loop/agent.py",
+          "src/cw_loop/checkpoint.py",
+          "src/cw_loop/cli.py",
+          "src/cw_loop/runner.py",
+          "tests/test_checkpoint.py",
+          "tests/test_cli.py",
+          "tests/test_runner.py"
+        ],
+        "build_design_path": ".cw/slices/loop-04-build-retry-and-failure-isolation/build-design.md",
+        "test_commands": [
+          ".venv/bin/python -m pytest --cov=cw_loop --cov-branch --cov-report=term-missing -v"
+        ],
+        "coverage": {
+          "tested": 10,
+          "gaps": 0
+        },
+        "verified_at": "2026-12-28T22:05:21.523Z",
+        "completed_at": "2026-12-28T22:20:56.025Z"
       }
     }
   }

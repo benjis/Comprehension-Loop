@@ -1,0 +1,510 @@
+{
+  "schemaVersion": 1,
+  "slice": "loop-04-build-retry-and-failure-isolation",
+  "nodes": [
+    {
+      "id": "R1",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Automatically retry build once with the failure summary on first build or artifact verification failure; merge normally without human intervention if the second attempt succeeds."
+    },
+    {
+      "id": "R2",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Stop auto-retrying after two consecutive build or verification failures, suspend only that Slice as failed, and trigger a local Build Failure Interrupt offering retry, skip, defer, abort, or quit."
+    },
+    {
+      "id": "R3",
+      "type": "requirement",
+      "kind": "business",
+      "summary": "Isolate single-Slice build failure so independent Slices proceed through design, build, and merge unblocked while direct and transitive downstream dependents remain blocked until resolved."
+    },
+    {
+      "id": "D1",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Bounded single auto-retry (max 2 automatic build attempts) on build/verification failure; merge immediately on second-attempt success without human interruption."
+    },
+    {
+      "id": "D2",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Propagate error code and truncated failure summary (preserving both stderr and stdout tails within 20 lines / 2000 chars) to every auto and manual build retry."
+    },
+    {
+      "id": "D3",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "After two consecutive failures, mark Slice failed, clean up temp worktree, and trigger Build Failure Interrupt with retry (1 manual attempt), skip, defer, abort (exit 2), and quit (exit 0)."
+    },
+    {
+      "id": "D4",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "DAG-aware fault-isolated scheduling: only dispatch Slices whose dependencies are all completed or skipped; failed Slices block direct and transitive dependents while independent Slices continue."
+    },
+    {
+      "id": "D5",
+      "type": "design",
+      "kind": "rule",
+      "origin": "design",
+      "summary": "Persist failed status, build_attempts, and failure summary in SQLite; pause Run (exit 0) when only failed/blocked Slices remain and re-surface Build Failure Interrupt on resume to unblock downstream."
+    },
+    {
+      "id": "EC1",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Manual retry at Build Failure Interrupt runs a single build attempt without extra auto-retry and returns to Build Failure Interrupt with updated failure summary if it fails again."
+    },
+    {
+      "id": "EC2",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Merge GitOperationError skips auto-retry and goes straight to Build Failure Interrupt; non-build GitOperationError (e.g. worktree creation) propagates fast-fail to CLI (exit 1) without marking Slice failed."
+    },
+    {
+      "id": "EC3",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Retrying a failed Slice after independent Slices advance Run Branch recreates a clean worktree from latest Run Branch HEAD and restores design_snapshot to avoid stale-base fast-forward failure."
+    },
+    {
+      "id": "EC4",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "EOF or Ctrl-C during Build Failure Interrupt acts as quit: keep Slice failed, pause Run, print resume command, exit 0."
+    },
+    {
+      "id": "EC5",
+      "type": "design",
+      "kind": "edge_case",
+      "origin": "design",
+      "summary": "Increment and persist build_attempts before starting each attempt; crash recovery of BUILDING re-runs the interrupted attempt without double-incrementing so attempt 1 keeps auto-retry and attempt 2 stops at 2."
+    },
+    {
+      "id": "T1",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Recreate a clean worktree from latest Run Branch and restore design_snapshot on every auto/manual retry instead of patching in-place on a dirty failed worktree."
+    },
+    {
+      "id": "T2",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Trigger Build Failure Interrupt immediately after two failures and require explicit defer to continue independent Slices, pausing with exit 0 once independent Slices complete."
+    },
+    {
+      "id": "T3",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Skipping a failed Slice at Build Failure Interrupt follows loop-03 semantics: warn about downstream dependents and allow them to proceed (use defer to keep downstream blocked)."
+    },
+    {
+      "id": "T4",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Add build_attempts INTEGER NOT NULL DEFAULT 0 column to slice_states in runs.sqlite3 with automatic idempotent ALTER TABLE migration for existing DBs."
+    },
+    {
+      "id": "T5",
+      "type": "design",
+      "kind": "tradeoff",
+      "origin": "design",
+      "summary": "Pass build failure summary via AgentInvocation.failure_summary, CW_LOOP_FAILURE_SUMMARY env var, and Previous Build Failure Summary stdin section separate from CW_LOOP_FEEDBACK."
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#SliceState",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#SliceState"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#create_run_checkpoint",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#create_run_checkpoint"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#save_slice_checkpoint",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#save_slice_checkpoint"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#ensure_slice_states_columns",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#ensure_slice_states_columns"
+    },
+    {
+      "id": "src/cw_loop/checkpoint.py#fetch_slice_states",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/checkpoint.py#fetch_slice_states"
+    },
+    {
+      "id": "src/cw_loop/agent.py#AgentInvocation",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#AgentInvocation"
+    },
+    {
+      "id": "src/cw_loop/agent.py#run_headless_agent",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#run_headless_agent"
+    },
+    {
+      "id": "src/cw_loop/agent.py#format_agent_failure_detail",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#format_agent_failure_detail"
+    },
+    {
+      "id": "src/cw_loop/agent.py#split_tail_budget",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#split_tail_budget"
+    },
+    {
+      "id": "src/cw_loop/agent.py#truncate_tail_text",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#truncate_tail_text"
+    },
+    {
+      "id": "src/cw_loop/agent.py#build_subprocess_environment",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#build_subprocess_environment"
+    },
+    {
+      "id": "src/cw_loop/agent.py#build_stdin_prompt",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/agent.py#build_stdin_prompt"
+    },
+    {
+      "id": "src/cw_loop/runner.py#BuildDecisionAction",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#BuildDecisionAction"
+    },
+    {
+      "id": "src/cw_loop/runner.py#BuildInterruptContext",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#BuildInterruptContext"
+    },
+    {
+      "id": "src/cw_loop/runner.py#BuildDecision",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#BuildDecision"
+    },
+    {
+      "id": "src/cw_loop/runner.py#RunResult",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#RunResult"
+    },
+    {
+      "id": "src/cw_loop/runner.py#run_serial_loop",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#run_serial_loop"
+    },
+    {
+      "id": "src/cw_loop/runner.py#resume_run",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#resume_run"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_run_state",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_run_state"
+    },
+    {
+      "id": "src/cw_loop/runner.py#select_next_slice",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#select_next_slice"
+    },
+    {
+      "id": "src/cw_loop/runner.py#are_slice_dependencies_satisfied",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#are_slice_dependencies_satisfied"
+    },
+    {
+      "id": "src/cw_loop/runner.py#compute_blocked_downstream_ids",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#compute_blocked_downstream_ids"
+    },
+    {
+      "id": "src/cw_loop/runner.py#collect_all_blocked_slice_ids",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#collect_all_blocked_slice_ids"
+    },
+    {
+      "id": "src/cw_loop/runner.py#collect_failed_slice_ids",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#collect_failed_slice_ids"
+    },
+    {
+      "id": "src/cw_loop/runner.py#build_run_result",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#build_run_result"
+    },
+    {
+      "id": "src/cw_loop/runner.py#prepare_slice_for_execution",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#prepare_slice_for_execution"
+    },
+    {
+      "id": "src/cw_loop/runner.py#handle_build_interrupt_loop",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#handle_build_interrupt_loop"
+    },
+    {
+      "id": "src/cw_loop/runner.py#execute_build_with_retry",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#execute_build_with_retry"
+    },
+    {
+      "id": "src/cw_loop/runner.py#collect_remaining_non_terminal_slices",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#collect_remaining_non_terminal_slices"
+    },
+    {
+      "id": "src/cw_loop/runner.py#restore_design_snapshot_if_present",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/runner.py#restore_design_snapshot_if_present"
+    },
+    {
+      "id": "src/cw_loop/cli.py#main",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#main"
+    },
+    {
+      "id": "src/cw_loop/cli.py#execute_resume_command",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#execute_resume_command"
+    },
+    {
+      "id": "src/cw_loop/cli.py#render_run_outcome",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#render_run_outcome"
+    },
+    {
+      "id": "src/cw_loop/cli.py#prompt_build_decision",
+      "type": "code",
+      "kind": "symbol",
+      "anchor": "src/cw_loop/cli.py#prompt_build_decision"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean"
+    },
+    {
+      "id": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column"
+    },
+    {
+      "id": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_merge_git_error_skips_auto_retry_and_worktree_error_propagates",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_merge_git_error_skips_auto_retry_and_worktree_error_propagates"
+    },
+    {
+      "id": "tests/test_runner.py#test_runner_crash_recovery_for_designing_design_approved_and_building",
+      "type": "test",
+      "kind": "unit",
+      "anchor": "tests/test_runner.py#test_runner_crash_recovery_for_designing_design_approved_and_building"
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock"
+    },
+    {
+      "id": "tests/test_cli.py#test_cli_build_interrupt_abort_exits_2",
+      "type": "test",
+      "kind": "acceptance",
+      "anchor": "tests/test_cli.py#test_cli_build_interrupt_abort_exits_2"
+    }
+  ],
+  "edges": [
+    { "from": "R1", "to": "D1", "relation": "realized_by" },
+    { "from": "R1", "to": "D2", "relation": "realized_by" },
+    { "from": "R1", "to": "EC2", "relation": "bounded_by" },
+    { "from": "R1", "to": "EC5", "relation": "bounded_by" },
+    { "from": "R1", "to": "T1", "relation": "constrained_by" },
+    { "from": "R1", "to": "T4", "relation": "constrained_by" },
+    { "from": "R1", "to": "T5", "relation": "constrained_by" },
+    { "from": "R2", "to": "D3", "relation": "realized_by" },
+    { "from": "R2", "to": "D5", "relation": "realized_by" },
+    { "from": "R2", "to": "EC1", "relation": "bounded_by" },
+    { "from": "R2", "to": "EC4", "relation": "bounded_by" },
+    { "from": "R2", "to": "T2", "relation": "constrained_by" },
+    { "from": "R3", "to": "D4", "relation": "realized_by" },
+    { "from": "R3", "to": "D5", "relation": "realized_by" },
+    { "from": "R3", "to": "EC3", "relation": "bounded_by" },
+    { "from": "R3", "to": "T3", "relation": "constrained_by" },
+    { "from": "D1", "to": "src/cw_loop/runner.py#execute_build_with_retry", "relation": "implemented_by" },
+    { "from": "D1", "to": "src/cw_loop/runner.py#restore_design_snapshot_if_present", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#AgentInvocation", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#run_headless_agent", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#format_agent_failure_detail", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#split_tail_budget", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#truncate_tail_text", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#build_subprocess_environment", "relation": "implemented_by" },
+    { "from": "D2", "to": "src/cw_loop/agent.py#build_stdin_prompt", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/runner.py#BuildDecisionAction", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/runner.py#BuildInterruptContext", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/runner.py#BuildDecision", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/runner.py#handle_build_interrupt_loop", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/runner.py#collect_remaining_non_terminal_slices", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/cli.py#prompt_build_decision", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/cli.py#main", "relation": "implemented_by" },
+    { "from": "D3", "to": "src/cw_loop/cli.py#render_run_outcome", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#RunResult", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#execute_run_state", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#select_next_slice", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#are_slice_dependencies_satisfied", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#compute_blocked_downstream_ids", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#collect_all_blocked_slice_ids", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#collect_failed_slice_ids", "relation": "implemented_by" },
+    { "from": "D4", "to": "src/cw_loop/runner.py#build_run_result", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#SliceState", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#create_run_checkpoint", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#save_slice_checkpoint", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#ensure_slice_states_columns", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/checkpoint.py#fetch_slice_states", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/runner.py#run_serial_loop", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/runner.py#resume_run", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/cli.py#execute_resume_command", "relation": "implemented_by" },
+    { "from": "D5", "to": "src/cw_loop/cli.py#render_run_outcome", "relation": "implemented_by" },
+    { "from": "EC1", "to": "src/cw_loop/runner.py#handle_build_interrupt_loop", "relation": "implemented_by" },
+    { "from": "EC1", "to": "src/cw_loop/runner.py#execute_build_with_retry", "relation": "implemented_by" },
+    { "from": "EC2", "to": "src/cw_loop/runner.py#execute_build_with_retry", "relation": "implemented_by" },
+    { "from": "EC3", "to": "src/cw_loop/runner.py#handle_build_interrupt_loop", "relation": "implemented_by" },
+    { "from": "EC3", "to": "src/cw_loop/runner.py#restore_design_snapshot_if_present", "relation": "implemented_by" },
+    { "from": "EC4", "to": "src/cw_loop/cli.py#prompt_build_decision", "relation": "implemented_by" },
+    { "from": "EC5", "to": "src/cw_loop/runner.py#prepare_slice_for_execution", "relation": "implemented_by" },
+    { "from": "EC5", "to": "src/cw_loop/runner.py#execute_build_with_retry", "relation": "implemented_by" },
+    { "from": "EC5", "to": "src/cw_loop/runner.py#execute_run_state", "relation": "implemented_by" },
+    { "from": "R1", "to": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock", "relation": "verified_by" },
+    { "from": "R2", "to": "tests/test_cli.py#test_cli_build_interrupt_abort_exits_2", "relation": "verified_by" },
+    { "from": "R2", "to": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock", "relation": "verified_by" },
+    { "from": "R3", "to": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock", "relation": "verified_by" },
+    { "from": "D1", "to": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design", "relation": "verified_by" },
+    { "from": "D2", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "verified_by" },
+    { "from": "D2", "to": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design", "relation": "verified_by" },
+    { "from": "D3", "to": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting", "relation": "verified_by" },
+    { "from": "D4", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "verified_by" },
+    { "from": "D5", "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean", "relation": "verified_by" },
+    { "from": "D5", "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column", "relation": "verified_by" },
+    { "from": "D5", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "verified_by" },
+    { "from": "EC1", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "verified_by" },
+    { "from": "EC2", "to": "tests/test_runner.py#test_runner_merge_git_error_skips_auto_retry_and_worktree_error_propagates", "relation": "verified_by" },
+    { "from": "EC3", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "verified_by" },
+    { "from": "EC4", "to": "tests/test_cli.py#test_cli_build_retry_defer_eof_and_resume_unblock", "relation": "verified_by" },
+    { "from": "EC5", "to": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting", "relation": "verified_by" },
+    { "from": "EC5", "to": "tests/test_runner.py#test_runner_crash_recovery_for_designing_design_approved_and_building", "relation": "verified_by" },
+    { "from": "src/cw_loop/checkpoint.py#SliceState", "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean", "relation": "exercised_by" },
+    { "from": "src/cw_loop/checkpoint.py#create_run_checkpoint", "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean", "relation": "exercised_by" },
+    { "from": "src/cw_loop/checkpoint.py#save_slice_checkpoint", "to": "tests/test_checkpoint.py#test_checkpoint_create_load_update_and_git_clean", "relation": "exercised_by" },
+    { "from": "src/cw_loop/checkpoint.py#initialize_checkpoint_schema", "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column", "relation": "exercised_by" },
+    { "from": "src/cw_loop/checkpoint.py#ensure_slice_states_columns", "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column", "relation": "exercised_by" },
+    { "from": "src/cw_loop/checkpoint.py#fetch_slice_states", "to": "tests/test_checkpoint.py#test_checkpoint_migrates_legacy_db_missing_build_attempts_column", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#AgentInvocation", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#run_headless_agent", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#format_agent_failure_detail", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#split_tail_budget", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#truncate_tail_text", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#build_subprocess_environment", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/agent.py#build_stdin_prompt", "to": "tests/test_runner.py#test_format_agent_failure_detail_and_env_stdin_contract", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#BuildDecisionAction", "to": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#BuildInterruptContext", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#BuildDecision", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#RunResult", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#run_serial_loop", "to": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#resume_run", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#execute_run_state", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#select_next_slice", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#are_slice_dependencies_satisfied", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#compute_blocked_downstream_ids", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#collect_all_blocked_slice_ids", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#collect_failed_slice_ids", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#build_run_result", "to": "tests/test_runner.py#test_runner_double_build_failure_manual_retry_defer_isolation_and_resume_unblock", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#prepare_slice_for_execution", "to": "tests/test_runner.py#test_runner_crash_recovery_for_designing_design_approved_and_building", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#handle_build_interrupt_loop", "to": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#execute_build_with_retry", "to": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#collect_remaining_non_terminal_slices", "to": "tests/test_runner.py#test_runner_build_interrupt_skip_abort_quit_and_crash_attempt_accounting", "relation": "exercised_by" },
+    { "from": "src/cw_loop/runner.py#restore_design_snapshot_if_present", "to": "tests/test_runner.py#test_runner_build_auto_retry_succeeds_without_interrupt_and_restores_design", "relation": "exercised_by" }
+  ]
+}
